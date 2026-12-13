@@ -6,6 +6,7 @@ import pandas as pd
 import io
 from contextlib import asynccontextmanager
 from datetime import datetime, date
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 # --- SQL СХЕМА ---
 INIT_SQL = """
@@ -93,14 +94,24 @@ async def lifespan(app: FastAPI):
         print("❌ КРИТИЧЕСКАЯ ОШИБКА: Переменная DATABASE_URL не задана!", flush=True)
         yield
         return
-        
-    # Автоматически исправляем старый формат ссылки на новый
+
+    # Заменяем устаревший префикс
     if db_url.startswith("postgres://"):
         db_url = db_url.replace("postgres://", "postgresql://", 1)
-        print("⚠️ Исправлен формат строки подключения на postgresql://", flush=True)
-        
+
+    # Разбираем URL, чтобы удалить параметры, которые не понимает asyncpg (sslmode, connection_limit)
+    parsed = urlparse(db_url)
+    query_params = parse_qs(parsed.query)
+    query_params.pop('connection_limit', None)
+    query_params.pop('sslmode', None) 
+
+    # Собираем очищенный URL обратно
+    new_query = urlencode(query_params, doseq=True)
+    db_url_clean = urlunparse(parsed._replace(query=new_query))
+
     try:
-        conn = await asyncpg.connect(db_url)
+        # Явно указываем asyncpg использовать SSL
+        conn = await asyncpg.connect(db_url_clean, ssl=True) 
         await conn.execute(INIT_SQL)
         await conn.close()
         print("✅ УСПЕХ: База данных подключена и таблицы созданы!", flush=True)
