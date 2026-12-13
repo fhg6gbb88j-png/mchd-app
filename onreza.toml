@@ -1,0 +1,6 @@
+[build]
+toolchain = "python"
+python_version = "3.12"
+
+[deploy]
+python_version = "3.12"
