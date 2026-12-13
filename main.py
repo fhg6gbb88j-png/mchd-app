@@ -89,13 +89,23 @@ ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAU
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db_url = os.getenv("DATABASE_URL")
-    if db_url:
-        try:
-            conn = await asyncpg.connect(db_url)
-            await conn.execute(INIT_SQL)
-            await conn.close()
-        except Exception as e:
-            print(f"❌ Ошибка БД: {e}")
+    if not db_url:
+        print("❌ КРИТИЧЕСКАЯ ОШИБКА: Переменная DATABASE_URL не задана!", flush=True)
+        yield
+        return
+        
+    # Автоматически исправляем старый формат ссылки на новый
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+        print("⚠️ Исправлен формат строки подключения на postgresql://", flush=True)
+        
+    try:
+        conn = await asyncpg.connect(db_url)
+        await conn.execute(INIT_SQL)
+        await conn.close()
+        print("✅ УСПЕХ: База данных подключена и таблицы созданы!", flush=True)
+    except Exception as e:
+        print(f"❌ ОШИБКА ПОДКЛЮЧЕНИЯ К БД: {e}", flush=True)
     yield
 
 app = FastAPI(title="EP & MCHD Registry", lifespan=lifespan)
@@ -408,7 +418,7 @@ HTML_PAGE = r"""
         </div>
     </div>
 
-    <!-- МОДАЛЬНЫЕ ОКНА (без изменений) -->
+    <!-- МОДАЛЬНЫЕ ОКНА -->
     <div id="employeeModal" class="modal">
         <div class="modal-content" style="width: 600px;">
             <h2 style="margin-top:0; font-size: 20px;">Новый сотрудник</h2>
@@ -431,8 +441,12 @@ HTML_PAGE = r"""
 
                 <div class="form-group">
                     <label>ИНН *</label>
-                    <input type="text" id="innInput" name="inn" required maxlength="12" oninput="validateInn(this)" placeholder="10 или 12 цифр">
-                    <span id="innHint" class="hint default">Введите 10 или 12 цифр</span>
+                    <input type="text" id="innInput" name="inn" required maxlength="12"
+                           pattern="[0-9]{12}" title="Введите ровно 12 цифр"
+                           oninput="validateInn(this)"
+                           style="max-width: 260px; font-family: 'Courier New', monospace; letter-spacing: 1px; font-size: 16px;"
+                           placeholder="12 цифр">
+                    <span id="innHint" class="hint default">Введите ровно 12 цифр</span>
                 </div>
                 
                 <div class="form-group">
@@ -770,10 +784,22 @@ HTML_PAGE = r"""
             document.getElementById('addEmployeeForm').reset();
             document.getElementById('newPositionInput').style.display = 'none';
             document.getElementById('innHint').className = 'hint default';
-            document.getElementById('innHint').innerText = 'Введите 10 или 12 цифр';
+            document.getElementById('innHint').innerText = 'Введите ровно 12 цифр';
             
-            await loadPositions();
+            // Открываем окно СРАЗУ, не дожидаясь базы данных
             document.getElementById('employeeModal').style.display = 'flex'; 
+            
+            try {
+                await loadPositions();
+            } catch (e) {
+                console.error("Ошибка загрузки должностей:", e);
+                // Если база упала, добавляем базовые должности
+                const select = document.getElementById('positionSelect');
+                select.innerHTML = '<option value="">Выберите должность...</option>';
+                select.innerHTML += '<option value="Менеджер">Менеджер</option>';
+                select.innerHTML += '<option value="Директор">Директор</option>';
+                select.innerHTML += '<option value="NEW">+ Добавить новую...</option>';
+            }
         }
 
         function openMchdModal() { 
@@ -802,11 +828,19 @@ HTML_PAGE = r"""
         function closeModal(modalId) { document.getElementById(modalId).style.display = 'none'; }
         
         function validateInn(input) {
-            input.value = input.value.replace(/[^0-9]/g, '');
-            const hint = document.getElementById('innHint'); const len = input.value.length;
-            if (len === 0) { hint.className = 'hint default'; hint.innerText = 'Введите 10 или 12 цифр'; }
-            else if (len === 10 || len === 12) { hint.className = 'hint success'; hint.innerText = 'Корректно (' + len + ')'; }
-            else { hint.className = 'hint error'; hint.innerText = 'Ошибка: введено ' + len + ' цифр'; }
+            input.value = input.value.replace(/[^0-9]/g, '').slice(0, 12);
+            const hint = document.getElementById('innHint');
+            const len = input.value.length;
+            if (len === 0) {
+                hint.className = 'hint default';
+                hint.innerText = 'Введите ровно 12 цифр';
+            } else if (len === 12) {
+                hint.className = 'hint success';
+                hint.innerText = 'Корректно (12 цифр)';
+            } else {
+                hint.className = 'hint error';
+                hint.innerText = 'Ошибка: введено ' + len + ' из 12 цифр';
+            }
         }
 
         function toggleNewPosition(select) {
@@ -822,6 +856,7 @@ HTML_PAGE = r"""
 
         async function loadPositions() {
             const response = await fetch('/positions');
+            if (!response.ok) throw new Error('Network response was not ok');
             const positions = await response.json();
             const select = document.getElementById('positionSelect');
             select.innerHTML = '<option value="">Выберите должность...</option>';
@@ -1222,7 +1257,7 @@ HTML_PAGE = r"""
             await fetch(`/tokens/${tokenId}/return`, { method: 'POST' });
             await viewEmployeeCard(empId);
             loadTokens();
-            loadEmployees(); // Обновляем список, чтобы убрать подсветку
+            loadEmployees();
         }
 
         async function returnCrypto(cryptoId, empId) {
@@ -1276,7 +1311,7 @@ HTML_PAGE = r"""
             } else {
                 closeModal('viewEmployeeModal');
                 loadEmployees(); 
-                loadCryptoPro(); // Обновляем таблицу КриптоПро, так как лицензии освободились
+                loadCryptoPro();
             }
         }
 
@@ -1354,7 +1389,7 @@ HTML_PAGE = r"""
             e.preventDefault(); 
             
             const innInput = document.getElementById('innInput');
-            if (innInput.value.length !== 10 && innInput.value.length !== 12) return alert('ИНН должен быть 10 или 12 цифр!');
+            if (innInput.value.length !== 12) return alert('ИНН должен содержать ровно 12 цифр!');
             
             const lastName = document.getElementById('empLastName').value.trim();
             const firstName = document.getElementById('empFirstName').value.trim();
@@ -1444,7 +1479,7 @@ HTML_PAGE = r"""
                 closeModal('assignTokenModal');
                 await viewEmployeeCard(empId);
                 loadTokens(); 
-                loadEmployees(); // Обновляем список, чтобы появилась подсветка
+                loadEmployees();
             } else {
                 alert('Ошибка при закреплении токена');
             }
@@ -1494,15 +1529,15 @@ HTML_PAGE = r"""
         const IMPORT_TEMPLATES = {
             employees: [
                 ['ИНН', 'ФИО', 'Должность', 'Email'],
-                ['7701234567', 'Иванов Иван Иванович', 'Менеджер', 'ivanov@example.com'],
+                ['770123456789', 'Иванов Иван Иванович', 'Менеджер', 'ivanov@example.com'],
             ],
             certificates: [
                 ['ИНН сотрудника', 'Отпечаток', 'Серийный номер', 'Издатель', 'Действует с', 'Действует до'],
-                ['7701234567', 'ABC123DEF456...', '01A2B3C4', 'АО "НПФ"', '01.01.2024', '31.12.2025'],
+                ['770123456789', 'ABC123DEF456...', '01A2B3C4', 'АО "НПФ"', '01.01.2024', '31.12.2025'],
             ],
             mchd: [
                 ['Номер', 'Дата выдачи', 'ИНН доверителя', 'Доверитель', 'ИНН представителя', 'Действует с', 'Действует до', 'Полномочия'],
-                ['UUID-...', '01.01.2024', '5027287864', 'ООО "ПК Инвест-Ба"', '7701234567', '01.01.2024', '31.12.2025', 'Подписание договоров'],
+                ['UUID-...', '01.01.2024', '5027287864', 'ООО "ПК Инвест-Ба"', '770123456789', '01.01.2024', '31.12.2025', 'Подписание договоров'],
             ],
             platforms: [
                 ['Название', 'Ссылка', 'Роли'],
@@ -1521,7 +1556,6 @@ HTML_PAGE = r"""
         function downloadTemplate(type) {
             const rows = IMPORT_TEMPLATES[type];
             if (!rows) return;
-            // Строим CSV (просто, без зависимостей)
             const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(';')).join('\n');
             const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
@@ -1623,7 +1657,7 @@ async def get_employees():
 async def create_employee(request: Request):
     data = await request.json()
     inn_str = data.get('inn', '').strip()
-    if len(inn_str) not in (10, 12): return {"status": "error", "message": "ИНН должен быть из 10 или 12 цифр!"}
+    if len(inn_str) != 12: return {"status": "error", "message": "ИНН должен содержать ровно 12 цифр!"}
     db_url = os.getenv("DATABASE_URL")
     conn = await asyncpg.connect(db_url)
     try:
@@ -1693,7 +1727,7 @@ async def upload_employees(file: UploadFile = File(...)):
                 inn = _clean(row['ИНН'])
                 full_name = _clean(row['ФИО'])
                 if not inn: errors.append(f"Строка {line}: пустой ИНН"); continue
-                if len(inn) not in (10, 12): errors.append(f"Строка {line}: ИНН '{inn}' не 10/12 цифр"); continue
+                if len(inn) != 12: errors.append(f"Строка {line}: ИНН '{inn}' должен содержать ровно 12 цифр"); continue
                 if not full_name: errors.append(f"Строка {line}: пустое ФИО"); continue
                 position = _clean(row.get('Должность')) or None
                 email = _clean(row.get('Email')) or None
