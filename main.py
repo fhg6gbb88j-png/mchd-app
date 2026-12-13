@@ -91,27 +91,27 @@ ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAU
 async def lifespan(app: FastAPI):
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
-        print("❌ КРИТИЧЕСКАЯ ОШИБКА: Переменная DATABASE_URL не задана!", flush=True)
+        print("❌ ОШИБКА: DATABASE_URL не задана!", flush=True)
         yield
         return
 
-    # Заменяем устаревший префикс
+    # 1. Приводим префикс к нужному виду
     if db_url.startswith("postgres://"):
         db_url = db_url.replace("postgres://", "postgresql://", 1)
 
-    # Разбираем URL, чтобы удалить параметры, которые не понимает asyncpg (sslmode, connection_limit)
+    # 2. Убираем из URL параметры, которые не понимает asyncpg
     parsed = urlparse(db_url)
     query_params = parse_qs(parsed.query)
+    query_params.pop('sslmode', None)
     query_params.pop('connection_limit', None)
-    query_params.pop('sslmode', None) 
 
-    # Собираем очищенный URL обратно
+    # 3. Собираем очищенный URL
     new_query = urlencode(query_params, doseq=True)
     db_url_clean = urlunparse(parsed._replace(query=new_query))
 
     try:
-        # Явно указываем asyncpg использовать SSL
-        conn = await asyncpg.connect(db_url_clean, ssl=True) 
+        # 4. Явно указываем asyncpg использовать SSL
+        conn = await asyncpg.connect(db_url_clean, ssl=True)
         await conn.execute(INIT_SQL)
         await conn.close()
         print("✅ УСПЕХ: База данных подключена и таблицы созданы!", flush=True)
