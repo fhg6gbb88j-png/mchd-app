@@ -1398,25 +1398,34 @@ HTML_PAGE = r"""
             if (!lastName || !firstName) return alert('Заполните Фамилию и Имя!');
 
             const fullName = `${lastName} ${firstName} ${middleName}`.trim();
-
             const formData = new FormData(e.target); 
             const data = Object.fromEntries(formData.entries());
-            
             data.full_name = fullName;
 
-            if (data.position === 'NEW') {
-                if (!data.new_position.trim()) return alert('Введите название новой должности');
-                const posRes = await fetch('/positions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name: data.new_position.trim() }) });
-                if (!posRes.ok) { const err = await posRes.json(); alert('Ошибка при добавлении должности: ' + (err.message || err.detail)); }
-                data.position = data.new_position.trim();
+            try {
+                if (data.position === 'NEW') {
+                    if (!data.new_position.trim()) return alert('Введите название новой должности');
+                    await fetch('/positions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name: data.new_position.trim() }) });
+                    data.position = data.new_position.trim();
+                }
+                delete data.new_position;
+
+                const res = await fetch('/employees', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
+                
+                // Если сервер вернул ошибку 500, показываем её!
+                if (!res.ok) {
+                    const text = await res.text();
+                    throw new Error(`Ошибка сервера: ${res.status}. ${text.substring(0, 100)}`);
+                }
+
+                const result = await res.json(); 
+                if (result.status === 'error') alert(result.message); 
+                else { closeModal('employeeModal'); loadEmployees(); }
+                
+            } catch (error) {
+                alert("Не удалось сохранить сотрудника.\n" + error.message);
+                console.error(error);
             }
-
-            delete data.new_position;
-
-            const res = await fetch('/employees', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-            const result = await res.json(); 
-            if (result.status === 'error') alert(result.message); 
-            else { closeModal('employeeModal'); loadEmployees(); }
         });
 
         document.getElementById('addCertForm').addEventListener('submit', async (e) => {
