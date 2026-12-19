@@ -47,8 +47,10 @@ async def lifespan(app: FastAPI):
     try:
         p = urlparse(_clean_db_url())
         print(f"🔍 DB host={p.hostname} port={p.port} db={p.path.lstrip('/')} user={p.username} ssl=SSLContext(CERT_NONE)", flush=True)
-        if p.hostname in ("localhost","127.0.0.1"): print("⚠️ DATABASE_URL указывает на localhost!", flush=True)
-        async with db_conn() as conn: await conn.execute(INIT_SQL)
+        if p.hostname in ("localhost","127.0.0.1"):
+            print("⚠️ DATABASE_URL указывает на localhost — проверьте интеграции/переменные ONREZA!", flush=True)
+        async with db_conn() as conn:
+            await conn.execute(INIT_SQL)
         print("✅ БД подключена и таблицы созданы!", flush=True)
     except Exception as e:
         print(f"❌ ОШИБКА БД: {type(e).__name__}: {e}", flush=True)
