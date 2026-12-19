@@ -87,31 +87,32 @@ CREATE TABLE IF NOT EXISTS cryptopro (
 ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'свободна';
 """
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    db_url = os.getenv("DATABASE_URL")
-    if not db_url:
-        print("❌ ОШИБКА: DATABASE_URL не задана!", flush=True)
-        yield
-        return
-
-    # 1. Приводим префикс к нужному виду
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
-
-    # 2. Убираем из URL параметры, которые не понимает asyncpg
-    parsed = urlparse(db_url)
+# --- ХЕЛПЕР ДЛЯ ПРАВИЛЬНОГО ПОДКЛЮЧЕНИЯ К БД ---
+async def get_db_conn():
+    raw_url = os.getenv("DATABASE_URL")
+    if not raw_url:
+        raise Exception("DATABASE_URL не задан!")
+    
+    if raw_url.startswith("postgres://"):
+        raw_url = raw_url.replace("postgres://", "postgresql://", 1)
+        
+    parsed = urlparse(raw_url)
     query_params = parse_qs(parsed.query)
+    
+    use_ssl = 'sslmode' in query_params and query_params['sslmode'][0] == 'require'
+    
     query_params.pop('sslmode', None)
     query_params.pop('connection_limit', None)
-
-    # 3. Собираем очищенный URL
+    
     new_query = urlencode(query_params, doseq=True)
-    db_url_clean = urlunparse(parsed._replace(query=new_query))
+    clean_url = urlunparse(parsed._replace(query=new_query))
+    
+    return await asyncpg.connect(clean_url, ssl=use_ssl)
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     try:
-        # 4. Явно указываем asyncpg использовать SSL
-        conn = await asyncpg.connect(db_url_clean, ssl=True)
+        conn = await get_db_conn()
         await conn.execute(INIT_SQL)
         await conn.close()
         print("✅ УСПЕХ: База данных подключена и таблицы созданы!", flush=True)
@@ -797,14 +798,12 @@ HTML_PAGE = r"""
             document.getElementById('innHint').className = 'hint default';
             document.getElementById('innHint').innerText = 'Введите ровно 12 цифр';
             
-            // Открываем окно СРАЗУ, не дожидаясь базы данных
             document.getElementById('employeeModal').style.display = 'flex'; 
             
             try {
                 await loadPositions();
             } catch (e) {
                 console.error("Ошибка загрузки должностей:", e);
-                // Если база упала, добавляем базовые должности
                 const select = document.getElementById('positionSelect');
                 select.innerHTML = '<option value="">Выберите должность...</option>';
                 select.innerHTML += '<option value="Менеджер">Менеджер</option>';
@@ -1423,7 +1422,6 @@ HTML_PAGE = r"""
 
                 const res = await fetch('/employees', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
                 
-                // Если сервер вернул ошибку 500, показываем её!
                 if (!res.ok) {
                     const text = await res.text();
                     throw new Error(`Ошибка сервера: ${res.status}. ${text.substring(0, 100)}`);
@@ -1655,8 +1653,7 @@ async def download_template(template_type: str):
 # ==========================================
 @app.get("/employees")
 async def get_employees():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT e.id, e.inn, e.full_name, e.position, e.status,
@@ -1678,8 +1675,7 @@ async def create_employee(request: Request):
     data = await request.json()
     inn_str = data.get('inn', '').strip()
     if len(inn_str) != 12: return {"status": "error", "message": "ИНН должен содержать ровно 12 цифр!"}
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         existing = await conn.fetchval("SELECT id FROM employees WHERE inn = $1", inn_str)
         if existing: return {"status": "error", "message": "Сотрудник с таким ИНН уже есть!"}
@@ -1695,8 +1691,7 @@ async def create_employee(request: Request):
 
 @app.post("/employees/{emp_id}/dismiss")
 async def dismiss_employee(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         active_certs = await conn.fetchval("SELECT COUNT(*) FROM certificates WHERE employee_id = $1 AND status = 'active'", emp_id)
         if active_certs > 0:
@@ -1737,8 +1732,7 @@ async def upload_employees(file: UploadFile = File(...)):
     if missing:
         return {"status": "error", "message": f"Нет обязательных колонок: {', '.join(missing)}"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
@@ -1772,8 +1766,7 @@ async def upload_employees(file: UploadFile = File(...)):
 # ==========================================
 @app.get("/positions")
 async def get_positions():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         rows = await conn.fetch("SELECT id, name FROM positions ORDER BY name")
         return [dict(r) for r in rows]
@@ -1783,8 +1776,7 @@ async def get_positions():
 @app.post("/positions")
 async def create_position(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("INSERT INTO positions (name) VALUES ($1) ON CONFLICT DO NOTHING", data['name'].strip())
         return {"status": "ok"}
@@ -1798,8 +1790,7 @@ async def create_position(request: Request):
 # ==========================================
 @app.get("/certificates")
 async def get_certificates():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT c.id, c.thumbprint, c.issuer, c.valid_from, c.valid_to, c.status, e.id AS employee_id, e.full_name 
@@ -1822,8 +1813,7 @@ async def get_certificates():
 
 @app.get("/employees/{emp_id}/certificates")
 async def get_employee_certificates(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT c.id, c.thumbprint, c.issuer, c.valid_from, c.valid_to, c.status
@@ -1847,8 +1837,7 @@ async def get_employee_certificates(emp_id: int):
 @app.post("/certificates")
 async def create_certificate(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         emp_status = await conn.fetchval("SELECT status FROM employees WHERE id = $1", int(data['employee_id']))
         if emp_status == 'fired':
@@ -1870,8 +1859,7 @@ async def create_certificate(request: Request):
 
 @app.post("/certificates/{cert_id}/revoke")
 async def revoke_certificate(cert_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE certificates SET status = 'revoked' WHERE id = $1", cert_id)
         return {"status": "ok"}
@@ -1882,8 +1870,7 @@ async def revoke_certificate(cert_id: int):
 
 @app.delete("/certificates/{cert_id}")
 async def delete_certificate(cert_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM certificates WHERE id = $1", cert_id)
         return {"status": "ok"}
@@ -1904,8 +1891,7 @@ async def upload_certificates(file: UploadFile = File(...)):
     if missing:
         return {"status": "error", "message": f"Нет обязательных колонок: {', '.join(missing)}"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
@@ -1948,8 +1934,7 @@ async def upload_certificates(file: UploadFile = File(...)):
 # ==========================================
 @app.get("/mchd")
 async def get_mchd():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT m.id, m.number, m.issue_date, m.principal_inn, m.principal_name, 
@@ -1974,8 +1959,7 @@ async def get_mchd():
 
 @app.get("/employees/{emp_id}/mchd")
 async def get_employee_mchd(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT id, number, principal_name, principal_inn, valid_to, status
@@ -1998,8 +1982,7 @@ async def get_employee_mchd(emp_id: int):
 @app.post("/mchd")
 async def create_mchd(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         rep_status = await conn.fetchval("SELECT status FROM employees WHERE id = $1", int(data['representative_id']))
         if rep_status == 'fired':
@@ -2025,8 +2008,7 @@ async def create_mchd(request: Request):
 
 @app.post("/mchd/{mchd_id}/revoke")
 async def revoke_mchd(mchd_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE mchd SET status = 'revoked' WHERE id = $1", mchd_id)
         return {"status": "ok"}
@@ -2037,8 +2019,7 @@ async def revoke_mchd(mchd_id: int):
 
 @app.delete("/mchd/{mchd_id}")
 async def delete_mchd(mchd_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM mchd WHERE id = $1", mchd_id)
         return {"status": "ok"}
@@ -2063,8 +2044,7 @@ async def upload_mchd(file: UploadFile = File(...)):
     if missing:
         return {"status": "error", "message": f"Нет обязательных колонок: {', '.join(missing)}"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
@@ -2113,8 +2093,7 @@ async def upload_mchd(file: UploadFile = File(...)):
 # ==========================================
 @app.get("/platforms")
 async def get_platforms():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         rows = await conn.fetch("SELECT id, name, url, roles FROM platforms ORDER BY name")
         return [dict(r) for r in rows]
@@ -2124,8 +2103,7 @@ async def get_platforms():
 @app.post("/platforms")
 async def create_platform(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("INSERT INTO platforms (name, url, roles) VALUES ($1, $2, $3)", data['name'].strip(), data.get('url'), data.get('roles'))
         return {"status": "ok"}
@@ -2138,8 +2116,7 @@ async def create_platform(request: Request):
 
 @app.delete("/platforms/{platform_id}")
 async def delete_platform(platform_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM platforms WHERE id = $1", platform_id)
         return {"status": "ok"}
@@ -2148,8 +2125,7 @@ async def delete_platform(platform_id: int):
 
 @app.get("/employees/{emp_id}/platforms")
 async def get_employee_platforms(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT ep.id, ep.role, p.name AS platform_name
@@ -2164,8 +2140,7 @@ async def get_employee_platforms(emp_id: int):
 
 @app.get("/platforms/{platform_id}/employees")
 async def get_platform_employees(platform_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT ep.id, ep.role, e.id AS employee_id, e.full_name
@@ -2181,8 +2156,7 @@ async def get_platform_employees(platform_id: int):
 @app.post("/employee_platforms")
 async def create_employee_platform(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         emp_status = await conn.fetchval("SELECT status FROM employees WHERE id = $1", int(data['employee_id']))
         if emp_status == 'fired':
@@ -2202,8 +2176,7 @@ async def create_employee_platform(request: Request):
 
 @app.delete("/employee_platforms/{ep_id}")
 async def delete_employee_platform(ep_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM employee_platforms WHERE id = $1", ep_id)
         return {"status": "ok"}
@@ -2222,8 +2195,7 @@ async def upload_platforms(file: UploadFile = File(...)):
     if "Название" not in df.columns:
         return {"status": "error", "message": "Нет обязательной колонки 'Название'"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
@@ -2252,8 +2224,7 @@ async def upload_platforms(file: UploadFile = File(...)):
 # ==========================================
 @app.get("/tokens")
 async def get_tokens():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT t.id, t.name, t.number, t.status, e.full_name
@@ -2268,8 +2239,7 @@ async def get_tokens():
 
 @app.get("/tokens/free")
 async def get_free_tokens():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         rows = await conn.fetch("SELECT id, name, number FROM tokens WHERE status = 'свободен' ORDER BY number")
         return [dict(r) for r in rows]
@@ -2278,8 +2248,7 @@ async def get_free_tokens():
 
 @app.get("/employees/{emp_id}/tokens")
 async def get_employee_tokens(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = "SELECT id, name, number, status FROM tokens WHERE employee_id = $1"
         rows = await conn.fetch(query, emp_id)
@@ -2290,8 +2259,7 @@ async def get_employee_tokens(emp_id: int):
 @app.post("/tokens")
 async def create_token(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         emp_id = int(data['employee_id']) if data.get('employee_id') else None
         await conn.execute("""
@@ -2310,8 +2278,7 @@ async def create_token(request: Request):
 async def assign_token(token_id: int, request: Request):
     data = await request.json()
     emp_id = int(data['employee_id'])
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE tokens SET status = 'занят', employee_id = $1 WHERE id = $2", emp_id, token_id)
         return {"status": "ok"}
@@ -2322,8 +2289,7 @@ async def assign_token(token_id: int, request: Request):
 
 @app.post("/tokens/{token_id}/return")
 async def return_token(token_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE tokens SET status = 'свободен', employee_id = NULL WHERE id = $1", token_id)
         return {"status": "ok"}
@@ -2334,8 +2300,7 @@ async def return_token(token_id: int):
 
 @app.delete("/tokens/{token_id}")
 async def delete_token(token_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM tokens WHERE id = $1", token_id)
         return {"status": "ok"}
@@ -2356,8 +2321,7 @@ async def upload_tokens(file: UploadFile = File(...)):
     if missing:
         return {"status": "error", "message": f"Нет обязательных колонок: {', '.join(missing)}"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
@@ -2397,8 +2361,7 @@ async def upload_tokens(file: UploadFile = File(...)):
 # ==========================================
 @app.get("/cryptopro")
 async def get_cryptopro():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = """
             SELECT c.id, c.license_key, c.valid_to, c.status, e.full_name
@@ -2418,8 +2381,7 @@ async def get_cryptopro():
 
 @app.get("/cryptopro/free")
 async def get_free_cryptopro():
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         rows = await conn.fetch("SELECT id, license_key, valid_to FROM cryptopro WHERE status = 'свободна' ORDER BY license_key")
         result = []
@@ -2433,8 +2395,7 @@ async def get_free_cryptopro():
 
 @app.get("/employees/{emp_id}/cryptopro")
 async def get_employee_cryptopro(emp_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         query = "SELECT id, license_key, valid_to, status FROM cryptopro WHERE employee_id = $1"
         rows = await conn.fetch(query, emp_id)
@@ -2450,8 +2411,7 @@ async def get_employee_cryptopro(emp_id: int):
 @app.post("/cryptopro")
 async def create_cryptopro(request: Request):
     data = await request.json()
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         valid_to = datetime.strptime(data['valid_to'], '%Y-%m-%d').date() if data.get('valid_to') else None
         emp_id = int(data['employee_id']) if data.get('employee_id') and data['status'] == 'занята' else None
@@ -2472,8 +2432,7 @@ async def create_cryptopro(request: Request):
 async def assign_cryptopro(crypto_id: int, request: Request):
     data = await request.json()
     emp_id = int(data['employee_id'])
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE cryptopro SET status = 'занята', employee_id = $1 WHERE id = $2", emp_id, crypto_id)
         return {"status": "ok"}
@@ -2484,8 +2443,7 @@ async def assign_cryptopro(crypto_id: int, request: Request):
 
 @app.post("/cryptopro/{crypto_id}/return")
 async def return_cryptopro(crypto_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("UPDATE cryptopro SET status = 'свободна', employee_id = NULL WHERE id = $1", crypto_id)
         return {"status": "ok"}
@@ -2496,8 +2454,7 @@ async def return_cryptopro(crypto_id: int):
 
 @app.delete("/cryptopro/{crypto_id}")
 async def delete_cryptopro(crypto_id: int):
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     try:
         await conn.execute("DELETE FROM cryptopro WHERE id = $1", crypto_id)
         return {"status": "ok"}
@@ -2516,8 +2473,7 @@ async def upload_cryptopro(file: UploadFile = File(...)):
     if "Ключ лицензии" not in df.columns:
         return {"status": "error", "message": "Нет обязательной колонки 'Ключ лицензии'"}
 
-    db_url = os.getenv("DATABASE_URL")
-    conn = await asyncpg.connect(db_url)
+    conn = await get_db_conn()
     success, errors = 0, []
     try:
         for idx, row in df.iterrows():
