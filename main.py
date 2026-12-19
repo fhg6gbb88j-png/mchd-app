@@ -51,29 +51,38 @@ CREATE TABLE IF NOT EXISTS cryptopro (
 ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'свободна';
 """
 
-@asynccontextmanager
-async def db_conn():
+def _clean_db_url() -> str:
     raw = os.getenv("DATABASE_URL")
     if not raw:
         raise RuntimeError("DATABASE_URL не задан в настройках приложения ONREZA!")
-    raw = raw.strip().strip('"').strip("'")
+    raw = raw.strip().strip('"').strip("'").replace("\n", "").replace("\r", "").strip()
     if raw.startswith("postgres://"):
         raw = raw.replace("postgres://", "postgresql://", 1)
     p = urlparse(raw)
     q = parse_qs(p.query)
-    sslmode = q.pop('sslmode', [None])[0]
-    q.pop('connection_limit', None)
-    clean = urlunparse(p._replace(query=urlencode(q, doseq=True)))
+    q.pop("sslmode", None)
+    q.pop("connection_limit", None)
+    return urlunparse(p._replace(query=urlencode(q, doseq=True)))
+
+@asynccontextmanager
+async def db_conn():
+    clean_url = _clean_db_url()
+    p = urlparse(clean_url)
     conn = None
     try:
-        conn = await asyncpg.connect(clean, ssl=True) if sslmode in ('require', 'verify-ca', 'verify-full') else await asyncpg.connect(clean)
+        # Для Kaiki/ONREZA обязательно SSL. ssl="require" шифрует соединение без проверки CA.
+        conn = await asyncpg.connect(clean_url, ssl="require")
         yield conn
     finally:
-        if conn: await conn.close()
+        if conn:
+            await conn.close()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
+        clean_url = _clean_db_url()
+        p = urlparse(clean_url)
+        print(f"🔍 Подключение к БД: host={p.hostname}, port={p.port}, db={p.path.lstrip('/')}, user={p.username}, ssl=require", flush=True)
         async with db_conn() as conn:
             await conn.execute(INIT_SQL)
         print("✅ БД подключена и таблицы созданы!", flush=True)
