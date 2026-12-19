@@ -87,27 +87,26 @@ CREATE TABLE IF NOT EXISTS cryptopro (
 ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'свободна';
 """
 
-# --- ХЕЛПЕР ДЛЯ ПРАВИЛЬНОГО ПОДКЛЮЧЕНИЯ К БД ---
 async def get_db_conn():
     raw_url = os.getenv("DATABASE_URL")
     if not raw_url:
-        raise Exception("DATABASE_URL не задан!")
-    
+        raise RuntimeError("DATABASE_URL не задан! Добавьте переменную в настройках приложения ONREZA.")
+    raw_url = raw_url.strip().strip('"').strip("'")
     if raw_url.startswith("postgres://"):
         raw_url = raw_url.replace("postgres://", "postgresql://", 1)
-        
+
     parsed = urlparse(raw_url)
     query_params = parse_qs(parsed.query)
-    
-    use_ssl = 'sslmode' in query_params and query_params['sslmode'][0] == 'require'
-    
-    query_params.pop('sslmode', None)
+
+    sslmode = query_params.pop('sslmode', [None])[0]
     query_params.pop('connection_limit', None)
-    
+
     new_query = urlencode(query_params, doseq=True)
     clean_url = urlunparse(parsed._replace(query=new_query))
-    
-    return await asyncpg.connect(clean_url, ssl=use_ssl)
+
+    if sslmode in ('require', 'verify-ca', 'verify-full'):
+        return await asyncpg.connect(clean_url, ssl=sslmode)
+    return await asyncpg.connect(clean_url)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -349,14 +348,13 @@ HTML_PAGE = r"""
                 <h3 style="margin-top:0;">Массовая загрузка из Excel</h3>
                 <p style="color: #666; margin-bottom: 20px;">
                     Для каждой сущности — свой шаблон. Скачайте шаблон, заполните и загрузите обратно.
-                    Строки с ошибками не прерывают процесс — они попадут в отчёт. Существующие записи обновляются по ключу (см. описание в каждой карточке).
+                    Строки с ошибками не прерывают процесс — они попадут в отчёт. Существующие записи обновляются по ключу.
                 </p>
                 <div class="import-grid">
 
                     <div class="import-card">
                         <h3>Сотрудники</h3>
-                        <p><b>Колонки:</b> ИНН*, ФИО*, Должность, Email.<br>
-                        <b>Ключ:</b> ИНН (обновляется).</p>
+                        <p><b>Колонки:</b> ИНН*, ФИО*, Должность, Email.<br><b>Ключ:</b> ИНН (обновляется).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('employees')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_employees').click()">Загрузить</button>
@@ -367,8 +365,7 @@ HTML_PAGE = r"""
 
                     <div class="import-card">
                         <h3>Сертификаты ЭП</h3>
-                        <p><b>Колонки:</b> ИНН сотрудника*, Отпечаток*, Серийный номер, Издатель, Действует с*, Действует до*.<br>
-                        <b>Ключ:</b> Отпечаток (обновляется).</p>
+                        <p><b>Колонки:</b> ИНН сотрудника*, Отпечаток*, Серийный номер, Издатель, Действует с*, Действует до*.<br><b>Ключ:</b> Отпечаток (обновляется).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('certificates')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_certificates').click()">Загрузить</button>
@@ -379,8 +376,7 @@ HTML_PAGE = r"""
 
                     <div class="import-card">
                         <h3>МЧД</h3>
-                        <p><b>Колонки:</b> Номер*, Дата выдачи*, ИНН доверителя*, Доверитель, ИНН представителя*, Действует с*, Действует до*, Полномочия.<br>
-                        <b>Ключ:</b> (Номер + Дата выдачи + ИНН доверителя).</p>
+                        <p><b>Колонки:</b> Номер*, Дата выдачи*, ИНН доверителя*, Доверитель, ИНН представителя*, Действует с*, Действует до*, Полномочия.<br><b>Ключ:</b> (Номер + Дата выдачи + ИНН доверителя).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('mchd')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_mchd').click()">Загрузить</button>
@@ -391,8 +387,7 @@ HTML_PAGE = r"""
 
                     <div class="import-card">
                         <h3>Площадки</h3>
-                        <p><b>Колонки:</b> Название*, Ссылка, Роли (через запятую).<br>
-                        <b>Ключ:</b> Название (обновляется).</p>
+                        <p><b>Колонки:</b> Название*, Ссылка, Роли (через запятую).<br><b>Ключ:</b> Название (обновляется).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('platforms')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_platforms').click()">Загрузить</button>
@@ -403,8 +398,7 @@ HTML_PAGE = r"""
 
                     <div class="import-card">
                         <h3>Токены</h3>
-                        <p><b>Колонки:</b> Название*, Номер*, ИНН сотрудника (если занят).<br>
-                        <b>Ключ:</b> Номер (обновляется).</p>
+                        <p><b>Колонки:</b> Название*, Номер*, ИНН сотрудника (если занят).<br><b>Ключ:</b> Номер (обновляется).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('tokens')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_tokens').click()">Загрузить</button>
@@ -415,8 +409,7 @@ HTML_PAGE = r"""
 
                     <div class="import-card">
                         <h3>КриптоПро (лицензии)</h3>
-                        <p><b>Колонки:</b> Ключ лицензии*, Действует до (пусто = бессрочно), ИНН сотрудника (если занята).<br>
-                        <b>Ключ:</b> Ключ лицензии (обновляется).</p>
+                        <p><b>Колонки:</b> Ключ лицензии*, Действует до (пусто = бессрочно), ИНН сотрудника (если занята).<br><b>Ключ:</b> Ключ лицензии (обновляется).</p>
                         <div class="btn-row">
                             <button class="btn-secondary" onclick="downloadTemplate('cryptopro')">Скачать шаблон</button>
                             <button class="btn-success" onclick="document.getElementById('file_cryptopro').click()">Загрузить</button>
@@ -781,9 +774,7 @@ HTML_PAGE = r"""
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active'); 
             if(tabElement) tabElement.classList.add('active');
-            
             localStorage.setItem('activeTab', tabId);
-
             if(tabId === 'tab-employees') loadEmployees();
             if(tabId === 'tab-certs') loadCertificates();
             if(tabId === 'tab-mchd') loadMchd();
@@ -797,18 +788,13 @@ HTML_PAGE = r"""
             document.getElementById('newPositionInput').style.display = 'none';
             document.getElementById('innHint').className = 'hint default';
             document.getElementById('innHint').innerText = 'Введите ровно 12 цифр';
-            
             document.getElementById('employeeModal').style.display = 'flex'; 
-            
             try {
                 await loadPositions();
             } catch (e) {
                 console.error("Ошибка загрузки должностей:", e);
                 const select = document.getElementById('positionSelect');
-                select.innerHTML = '<option value="">Выберите должность...</option>';
-                select.innerHTML += '<option value="Менеджер">Менеджер</option>';
-                select.innerHTML += '<option value="Директор">Директор</option>';
-                select.innerHTML += '<option value="NEW">+ Добавить новую...</option>';
+                select.innerHTML = '<option value="">Выберите должность...</option><option value="Менеджер">Менеджер</option><option value="Директор">Директор</option><option value="NEW">+ Добавить новую...</option>';
             }
         }
 
@@ -841,27 +827,15 @@ HTML_PAGE = r"""
             input.value = input.value.replace(/[^0-9]/g, '').slice(0, 12);
             const hint = document.getElementById('innHint');
             const len = input.value.length;
-            if (len === 0) {
-                hint.className = 'hint default';
-                hint.innerText = 'Введите ровно 12 цифр';
-            } else if (len === 12) {
-                hint.className = 'hint success';
-                hint.innerText = 'Корректно (12 цифр)';
-            } else {
-                hint.className = 'hint error';
-                hint.innerText = 'Ошибка: введено ' + len + ' из 12 цифр';
-            }
+            if (len === 0) { hint.className = 'hint default'; hint.innerText = 'Введите ровно 12 цифр'; }
+            else if (len === 12) { hint.className = 'hint success'; hint.innerText = 'Корректно (12 цифр)'; }
+            else { hint.className = 'hint error'; hint.innerText = 'Ошибка: введено ' + len + ' из 12 цифр'; }
         }
 
         function toggleNewPosition(select) {
             const input = document.getElementById('newPositionInput');
-            if (select.value === 'NEW') {
-                input.style.display = 'block';
-                input.focus();
-            } else {
-                input.style.display = 'none';
-                input.value = '';
-            }
+            if (select.value === 'NEW') { input.style.display = 'block'; input.focus(); }
+            else { input.style.display = 'none'; input.value = ''; }
         }
 
         async function loadPositions() {
@@ -870,9 +844,7 @@ HTML_PAGE = r"""
             const positions = await response.json();
             const select = document.getElementById('positionSelect');
             select.innerHTML = '<option value="">Выберите должность...</option>';
-            positions.forEach(p => {
-                select.innerHTML += `<option value="${p.name}">${p.name}</option>`;
-            });
+            positions.forEach(p => { select.innerHTML += `<option value="${p.name}">${p.name}</option>`; });
             select.innerHTML += '<option value="NEW">+ Добавить новую...</option>';
         }
 
@@ -881,12 +853,9 @@ HTML_PAGE = r"""
             if (inp.id === 'mchdRepSearch') listId = 'autocomplete-list-mchd';
             if (inp.id === 'tokenEmployeeSearch') listId = 'autocomplete-list-token';
             if (inp.id === 'cryptoEmployeeSearch') listId = 'autocomplete-list-crypto';
-
             const list = document.getElementById(listId); list.innerHTML = '';
             const val = inp.value.toLowerCase(); if (!val) { list.style.display = 'none'; return; }
-            
             const matches = allEmployees.filter(emp => emp.status === 'active' && (emp.full_name.toLowerCase().includes(val) || emp.inn.includes(val)));
-            
             if (matches.length === 0) { list.style.display = 'none'; return; }
             list.style.display = 'block';
             matches.forEach(emp => {
@@ -911,27 +880,14 @@ HTML_PAGE = r"""
         async function loadEmployees() {
             const response = await fetch('/employees'); allEmployees = await response.json();
             const tbody = document.getElementById('tableBody'); tbody.innerHTML = allEmployees.length === 0 ? '<tr><td colspan="5" style="text-align:center; color:#888;">Нет данных</td></tr>' : '';
-            
             allEmployees.forEach(emp => {
                 const isFired = emp.status === 'fired';
-                
                 let rowClass = 'employee-row';
-                if (isFired) {
-                    rowClass += ' fired-row';
-                } else if (emp.has_tokens) {
-                    rowClass += ' has-token-warning';
-                }
-
+                if (isFired) rowClass += ' fired-row';
+                else if (emp.has_tokens) rowClass += ' has-token-warning';
                 const nameDisplay = emp.has_tokens ? `${emp.full_name} <span class="token-badge" title="У сотрудника на руках токен! Увольнение заблокировано.">Токен</span>` : emp.full_name;
-
-                const actionBtn = isFired 
-                    ? '<span class="badge-fired">УВОЛЕН</span>' 
-                    : `<button class="btn-danger" onclick="event.stopPropagation(); dismissEmployee(${emp.id})">Уволить</button>`;
-                
-                tbody.innerHTML += `<tr class="${rowClass}" onclick="viewEmployeeCard(${emp.id})">
-                    <td>${emp.id}</td><td>${nameDisplay}</td><td>${emp.inn}</td><td>${emp.position || '-'}</td>
-                    <td>${actionBtn}</td>
-                </tr>`;
+                const actionBtn = isFired ? '<span class="badge-fired">УВОЛЕН</span>' : `<button class="btn-danger" onclick="event.stopPropagation(); dismissEmployee(${emp.id})">Уволить</button>`;
+                tbody.innerHTML += `<tr class="${rowClass}" onclick="viewEmployeeCard(${emp.id})"><td>${emp.id}</td><td>${nameDisplay}</td><td>${emp.inn}</td><td>${emp.position || '-'}</td><td>${actionBtn}</td></tr>`;
             });
         }
 
@@ -939,30 +895,17 @@ HTML_PAGE = r"""
             const response = await fetch('/certificates'); allCerts = await response.json();
             const tbody = document.getElementById('certsTableBody'); tbody.innerHTML = allCerts.length === 0 ? '<tr><td colspan="7" style="text-align:center; color:#888;">Нет сертификатов</td></tr>' : '';
             const today = new Date();
-            
             allCerts.forEach(cert => {
                 const isRevoked = cert.status === 'revoked';
-                let rowClass = '';
-                let statusText = 'Активен';
-                let actionBtn = '';
-
-                if (isRevoked) {
-                    rowClass = 'fired-row'; 
-                    statusText = '<span class="badge-revoked">ОТОЗВАН</span>';
-                    actionBtn = ''; 
-                } else {
-                    const validTo = new Date(cert.valid_to); 
-                    const diffDays = Math.ceil((validTo - today) / (1000 * 60 * 60 * 24)); 
+                let rowClass = ''; let statusText = 'Активен'; let actionBtn = '';
+                if (isRevoked) { rowClass = 'fired-row'; statusText = '<span class="badge-revoked">ОТОЗВАН</span>'; actionBtn = ''; }
+                else {
+                    const validTo = new Date(cert.valid_to);
+                    const diffDays = Math.ceil((validTo - today) / (1000 * 60 * 60 * 24));
                     if (diffDays < 30) { rowClass = 'expiring'; statusText = 'Истекает!'; }
-                    
                     actionBtn = `<button class="btn-warning" onclick="revokeCertFromTable(${cert.id})">Отозвать</button>`;
                 }
-
-                tbody.innerHTML += `<tr class="${rowClass}">
-                    <td>${cert.full_name}</td><td>${cert.thumbprint}</td><td>${cert.issuer || '-'}</td>
-                    <td>${cert.valid_from || '-'}</td><td>${cert.valid_to}</td>
-                    <td>${statusText}</td><td>${actionBtn}</td>
-                </tr>`;
+                tbody.innerHTML += `<tr class="${rowClass}"><td>${cert.full_name}</td><td>${cert.thumbprint}</td><td>${cert.issuer || '-'}</td><td>${cert.valid_from || '-'}</td><td>${cert.valid_to}</td><td>${statusText}</td><td>${actionBtn}</td></tr>`;
             });
         }
 
@@ -970,34 +913,17 @@ HTML_PAGE = r"""
             const response = await fetch('/mchd'); allMchd = await response.json();
             const tbody = document.getElementById('mchdTableBody'); tbody.innerHTML = allMchd.length === 0 ? '<tr><td colspan="7" style="text-align:center; color:#888;">Нет доверенностей</td></tr>' : '';
             const today = new Date();
-            
             allMchd.forEach(m => {
                 const isRevoked = m.status === 'revoked';
-                let rowClass = '';
-                let statusText = 'Активна';
-                let actionBtn = '';
-
-                if (isRevoked) {
-                    rowClass = 'fired-row';
-                    statusText = '<span class="badge-revoked">ОТОЗВАНА</span>';
-                    actionBtn = ''; 
-                } else {
-                    const validTo = new Date(m.valid_to); 
-                    const diffDays = Math.ceil((validTo - today) / (1000 * 60 * 60 * 24)); 
+                let rowClass = ''; let statusText = 'Активна'; let actionBtn = '';
+                if (isRevoked) { rowClass = 'fired-row'; statusText = '<span class="badge-revoked">ОТОЗВАНА</span>'; actionBtn = ''; }
+                else {
+                    const validTo = new Date(m.valid_to);
+                    const diffDays = Math.ceil((validTo - today) / (1000 * 60 * 60 * 24));
                     if (diffDays < 30) { rowClass = 'expiring'; statusText = 'Истекает!'; }
-                    
                     actionBtn = `<button class="btn-warning" onclick="revokeMchdFromTable(${m.id})">Отозвать</button>`;
                 }
-
-                tbody.innerHTML += `<tr class="${rowClass}">
-                    <td>${m.representative_full_name || m.representative_inn}</td>
-                    <td>${m.principal_name || m.principal_inn}</td>
-                    <td>${m.number}</td>
-                    <td>${m.issue_date}</td>
-                    <td>${m.valid_to}</td>
-                    <td>${statusText}</td>
-                    <td>${actionBtn}</td>
-                </tr>`;
+                tbody.innerHTML += `<tr class="${rowClass}"><td>${m.representative_full_name || m.representative_inn}</td><td>${m.principal_name || m.principal_inn}</td><td>${m.number}</td><td>${m.issue_date}</td><td>${m.valid_to}</td><td>${statusText}</td><td>${actionBtn}</td></tr>`;
             });
         }
 
@@ -1013,36 +939,21 @@ HTML_PAGE = r"""
         async function loadTokens() {
             const response = await fetch('/tokens'); allTokens = await response.json();
             const tbody = document.getElementById('tokensTableBody'); tbody.innerHTML = allTokens.length === 0 ? '<tr><td colspan="5" style="text-align:center; color:#888;">Нет токенов</td></tr>' : '';
-            
             allTokens.forEach(t => {
                 const isFree = t.status === 'свободен';
                 const statusBadge = isFree ? '<span class="badge-free">Свободен</span>' : '<span class="badge-occupied">Занят</span>';
-                tbody.innerHTML += `<tr>
-                    <td>${t.name}</td>
-                    <td>${t.number}</td>
-                    <td>${statusBadge}</td>
-                    <td>${t.full_name || '-'}</td>
-                    <td><button class="btn-danger" onclick="deleteToken(${t.id})">Удалить</button></td>
-                </tr>`;
+                tbody.innerHTML += `<tr><td>${t.name}</td><td>${t.number}</td><td>${statusBadge}</td><td>${t.full_name || '-'}</td><td><button class="btn-danger" onclick="deleteToken(${t.id})">Удалить</button></td></tr>`;
             });
         }
 
         async function loadCryptoPro() {
             const response = await fetch('/cryptopro'); allCrypto = await response.json();
             const tbody = document.getElementById('cryptoproTableBody'); tbody.innerHTML = allCrypto.length === 0 ? '<tr><td colspan="5" style="text-align:center; color:#888;">Нет лицензий</td></tr>' : '';
-            
             allCrypto.forEach(c => {
                 const isFree = c.status === 'свободна';
                 const statusBadge = isFree ? '<span class="badge-free">Свободна</span>' : '<span class="badge-occupied">Занята</span>';
                 const dateText = c.valid_to ? c.valid_to : 'Бессрочно';
-                
-                tbody.innerHTML += `<tr>
-                    <td>${c.license_key}</td>
-                    <td>${dateText}</td>
-                    <td>${statusBadge}</td>
-                    <td>${c.full_name || '-'}</td>
-                    <td><button class="btn-danger" onclick="deleteCrypto(${c.id})">Удалить</button></td>
-                </tr>`;
+                tbody.innerHTML += `<tr><td>${c.license_key}</td><td>${dateText}</td><td>${statusBadge}</td><td>${c.full_name || '-'}</td><td><button class="btn-danger" onclick="deleteCrypto(${c.id})">Удалить</button></td></tr>`;
             });
         }
 
@@ -1072,12 +983,8 @@ HTML_PAGE = r"""
             const isPerpetual = document.getElementById('cryptoIsPerpetual').checked;
             const dateGroup = document.getElementById('cryptoDateGroup');
             const dateInput = document.getElementById('cryptoValidTo');
-            if (isPerpetual) {
-                dateGroup.style.display = 'none';
-                dateInput.value = '';
-            } else {
-                dateGroup.style.display = 'block';
-            }
+            if (isPerpetual) { dateGroup.style.display = 'none'; dateInput.value = ''; }
+            else { dateGroup.style.display = 'block'; }
         }
 
         function toggleCryptoEmployee() {
@@ -1086,111 +993,59 @@ HTML_PAGE = r"""
         }
 
         async function openAssignTokenModal() {
-            try {
-                const empRes = await fetch('/employees');
-                if (empRes.ok) allEmployees = await empRes.json();
-            } catch (e) { /* оставляем прежний массив */ }
-
-            const res = await fetch('/tokens/free');
-            freeTokens = await res.json();
-            
+            try { const empRes = await fetch('/employees'); if (empRes.ok) allEmployees = await empRes.json(); } catch (e) {}
+            const res = await fetch('/tokens/free'); freeTokens = await res.json();
             document.getElementById('assignTokenForm').reset();
             document.getElementById('assignTokenEmpId').value = parseInt(currentEmployeeId);
             document.getElementById('assignTokenId').value = '';
-            
             document.getElementById('assignTokenModal').style.display = 'flex';
-            
             autocompleteToken(document.getElementById('tokenSearch'));
         }
 
         function autocompleteToken(inp) {
-            const list = document.getElementById('autocomplete-list-token-search');
-            list.innerHTML = '';
+            const list = document.getElementById('autocomplete-list-token-search'); list.innerHTML = '';
             const val = inp.value.toLowerCase(); 
-            
             const matches = freeTokens.filter(t => t.number.toLowerCase().includes(val) || t.name.toLowerCase().includes(val));
-            
-            if (matches.length === 0) { 
-                list.innerHTML = '<div style="padding: 10px; color: #888;">Нет доступных токенов</div>';
-                list.style.display = 'block'; 
-                return; 
-            }
-            
+            if (matches.length === 0) { list.innerHTML = '<div style="padding: 10px; color: #888;">Нет доступных токенов</div>'; list.style.display = 'block'; return; }
             list.style.display = 'block';
             matches.forEach(t => {
-                const item = document.createElement('div'); 
-                item.innerHTML = `<strong>${t.number}</strong> (${t.name})`;
-                item.onclick = function() {
-                    inp.value = t.number;
-                    document.getElementById('assignTokenId').value = t.id;
-                    list.style.display = 'none';
-                };
+                const item = document.createElement('div'); item.innerHTML = `<strong>${t.number}</strong> (${t.name})`;
+                item.onclick = function() { inp.value = t.number; document.getElementById('assignTokenId').value = t.id; list.style.display = 'none'; };
                 list.appendChild(item);
             });
         }
 
         async function openAssignCryptoModal() {
-            try {
-                const empRes = await fetch('/employees');
-                if (empRes.ok) allEmployees = await empRes.json();
-            } catch (e) { /* оставляем прежний массив */ }
-
-            const res = await fetch('/cryptopro/free');
-            freeCrypto = await res.json();
-            
+            try { const empRes = await fetch('/employees'); if (empRes.ok) allEmployees = await empRes.json(); } catch (e) {}
+            const res = await fetch('/cryptopro/free'); freeCrypto = await res.json();
             document.getElementById('assignCryptoForm').reset();
             document.getElementById('assignCryptoEmpId').value = parseInt(currentEmployeeId);
             document.getElementById('assignCryptoId').value = '';
-            
             document.getElementById('assignCryptoModal').style.display = 'flex';
-
             autocompleteCrypto(document.getElementById('cryptoSearch'));
         }
 
         function autocompleteCrypto(inp) {
-            const list = document.getElementById('autocomplete-list-crypto-search');
-            list.innerHTML = '';
+            const list = document.getElementById('autocomplete-list-crypto-search'); list.innerHTML = '';
             const val = inp.value.toLowerCase(); 
-            
             const matches = freeCrypto.filter(c => c.license_key.toLowerCase().includes(val));
-            
-            if (matches.length === 0) { 
-                list.innerHTML = '<div style="padding: 10px; color: #888;">Нет доступных лицензий</div>';
-                list.style.display = 'block'; 
-                return; 
-            }
-            
+            if (matches.length === 0) { list.innerHTML = '<div style="padding: 10px; color: #888;">Нет доступных лицензий</div>'; list.style.display = 'block'; return; }
             list.style.display = 'block';
             matches.forEach(c => {
-                const item = document.createElement('div'); 
-                item.innerHTML = `<strong>${c.license_key}</strong>`;
-                item.onclick = function() {
-                    inp.value = c.license_key;
-                    document.getElementById('assignCryptoId').value = c.id;
-                    list.style.display = 'none';
-                };
+                const item = document.createElement('div'); item.innerHTML = `<strong>${c.license_key}</strong>`;
+                item.onclick = function() { inp.value = c.license_key; document.getElementById('assignCryptoId').value = c.id; list.style.display = 'none'; };
                 list.appendChild(item);
             });
         }
 
         async function viewEmployeeCard(empId) {
-            empId = parseInt(empId);
-            currentEmployeeId = empId;
-
+            empId = parseInt(empId); currentEmployeeId = empId;
             let emp = allEmployees.find(e => e.id === empId);
             if (!emp) {
-                try {
-                    const res = await fetch('/employees');
-                    if (res.ok) {
-                        allEmployees = await res.json();
-                        emp = allEmployees.find(e => e.id === empId);
-                    }
-                } catch (e) { /* игнорируем */ }
+                try { const res = await fetch('/employees'); if (res.ok) { allEmployees = await res.json(); emp = allEmployees.find(e => e.id === empId); } } catch (e) {}
             }
-
             if (!emp) { alert("Ошибка: сотрудник не найден"); return; }
             document.getElementById('viewEmployeeTitle').innerText = `Карточка: ${emp.full_name}`;
-            
             const isFired = emp.status === 'fired';
             document.getElementById('btn-add-cert-from-card').style.display = isFired ? 'none' : 'inline-block';
             document.getElementById('btn-add-mchd-from-card').style.display = isFired ? 'none' : 'inline-block';
@@ -1258,23 +1113,19 @@ HTML_PAGE = r"""
                     tbodyCrypto.innerHTML += `<tr><td>${c.license_key}</td><td>${dateText}</td><td>${c.status}</td><td><button class="btn-warning" onclick="returnCrypto(${c.id}, ${empId})">Вернуть</button></td></tr>`;
                 });
             }
-
             document.getElementById('viewEmployeeModal').style.display = 'flex';
         }
 
         async function returnToken(tokenId, empId) {
             if (!confirm('Вернуть токен на склад? (Статус станет "Свободен")')) return;
             await fetch(`/tokens/${tokenId}/return`, { method: 'POST' });
-            await viewEmployeeCard(empId);
-            loadTokens();
-            loadEmployees();
+            await viewEmployeeCard(empId); loadTokens(); loadEmployees();
         }
 
         async function returnCrypto(cryptoId, empId) {
             if (!confirm('Вернуть лицензию? (Статус станет "Свободна")')) return;
             await fetch(`/cryptopro/${cryptoId}/return`, { method: 'POST' });
-            await viewEmployeeCard(empId);
-            loadCryptoPro();
+            await viewEmployeeCard(empId); loadCryptoPro();
         }
 
         async function viewPlatformCard(platformId, platformName) {
@@ -1282,28 +1133,17 @@ HTML_PAGE = r"""
             const tbody = document.getElementById('platformEmployeesBody');
             tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:#888;">Загрузка...</td></tr>';
             document.getElementById('viewPlatformModal').style.display = 'flex';
-
             try {
                 const response = await fetch(`/platforms/${platformId}/employees`);
                 const data = await response.json();
-
-                if (data.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:#888;">Нет сотрудников с доступом к этой площадке</td></tr>';
-                } else {
+                if (data.length === 0) { tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:#888;">Нет сотрудников с доступом к этой площадке</td></tr>'; }
+                else {
                     tbody.innerHTML = '';
                     data.forEach(emp => {
-                        tbody.innerHTML += `<tr>
-                            <td>
-                                <a href="javascript:void(0)" onclick="closeModal('viewPlatformModal'); viewEmployeeCard(${emp.employee_id})" style="color: #1976d2; text-decoration: underline; font-weight: bold;">${emp.full_name}</a>
-                            </td>
-                            <td>${emp.role || '-'}</td>
-                            <td><button class="btn-danger" onclick="deleteEmpPlatform(${emp.id}, null, true)">Исключить</button></td>
-                        </tr>`;
+                        tbody.innerHTML += `<tr><td><a href="javascript:void(0)" onclick="closeModal('viewPlatformModal'); viewEmployeeCard(${emp.employee_id})" style="color: #1976d2; text-decoration: underline; font-weight: bold;">${emp.full_name}</a></td><td>${emp.role || '-'}</td><td><button class="btn-danger" onclick="deleteEmpPlatform(${emp.id}, null, true)">Исключить</button></td></tr>`;
                     });
                 }
-            } catch (e) {
-                tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:red;">Ошибка загрузки данных</td></tr>';
-            }
+            } catch (e) { tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:red;">Ошибка загрузки данных</td></tr>'; }
         }
 
         async function dismissEmployee(id) { 
@@ -1313,47 +1153,17 @@ HTML_PAGE = r"""
             if (result.status === 'error') {
                 alert(result.message);
                 if (document.getElementById('viewEmployeeModal').style.display !== 'flex') {
-                    setTimeout(() => {
-                        switchTab('tab-employees', document.getElementById('btn-tab-employees'));
-                        viewEmployeeCard(parseInt(id));
-                    }, 100);
+                    setTimeout(() => { switchTab('tab-employees', document.getElementById('btn-tab-employees')); viewEmployeeCard(parseInt(id)); }, 100);
                 }
-            } else {
-                closeModal('viewEmployeeModal');
-                loadEmployees(); 
-                loadCryptoPro();
-            }
+            } else { closeModal('viewEmployeeModal'); loadEmployees(); loadCryptoPro(); }
         }
 
-        async function revokeCert(id) { 
-            if (!confirm('Отозвать сертификат?')) return; 
-            await fetch(`/certificates/${id}/revoke`, { method: 'POST' }); 
-            await viewEmployeeCard(currentEmployeeId);
-            loadCertificates(); 
-        }
-
-        async function revokeMchd(id) { 
-            if (!confirm('Отозвать доверенность?')) return; 
-            await fetch(`/mchd/${id}/revoke`, { method: 'POST' }); 
-            await viewEmployeeCard(currentEmployeeId);
-            loadMchd(); 
-        }
-
-        async function revokeCertFromTable(id) {
-            if (!confirm('Отозвать сертификат?')) return; 
-            await fetch(`/certificates/${id}/revoke`, { method: 'POST' }); 
-            loadCertificates(); 
-        }
-
-        async function revokeMchdFromTable(id) {
-            if (!confirm('Отозвать доверенность?')) return; 
-            await fetch(`/mchd/${id}/revoke`, { method: 'POST' }); 
-            loadMchd(); 
-        }
-
+        async function revokeCert(id) { if (!confirm('Отозвать сертификат?')) return; await fetch(`/certificates/${id}/revoke`, { method: 'POST' }); await viewEmployeeCard(currentEmployeeId); loadCertificates(); }
+        async function revokeMchd(id) { if (!confirm('Отозвать доверенность?')) return; await fetch(`/mchd/${id}/revoke`, { method: 'POST' }); await viewEmployeeCard(currentEmployeeId); loadMchd(); }
+        async function revokeCertFromTable(id) { if (!confirm('Отозвать сертификат?')) return; await fetch(`/certificates/${id}/revoke`, { method: 'POST' }); loadCertificates(); }
+        async function revokeMchdFromTable(id) { if (!confirm('Отозвать доверенность?')) return; await fetch(`/mchd/${id}/revoke`, { method: 'POST' }); loadMchd(); }
         async function deleteToken(id) { if (!confirm('Удалить токен?')) return; await fetch(`/tokens/${id}`, { method: 'DELETE' }); loadTokens(); loadEmployees(); }
         async function deleteCrypto(id) { if (!confirm('Удалить лицензию?')) return; await fetch(`/cryptopro/${id}`, { method: 'DELETE' }); loadCryptoPro(); }
-
         async function deleteCert(id) { if (!confirm('Удалить сертификат?')) return; await fetch(`/certificates/${id}`, { method: 'DELETE' }); loadCertificates(); if (document.getElementById('viewEmployeeModal').style.display === 'flex') viewEmployeeCard(currentEmployeeId); }
         async function deleteMchd(id) { if (!confirm('Удалить доверенность?')) return; await fetch(`/mchd/${id}`, { method: 'DELETE' }); loadMchd(); if (document.getElementById('viewEmployeeModal').style.display === 'flex') viewEmployeeCard(currentEmployeeId); }
         async function deletePlatform(id) { if (!confirm('Удалить площадку?')) return; await fetch(`/platforms/${id}`, { method: 'DELETE' }); loadPlatforms(); }
@@ -1361,11 +1171,7 @@ HTML_PAGE = r"""
         async function deleteEmpPlatform(id, empId, fromPlatformView = false) { 
             if (!confirm('Исключить сотрудника из площадки?')) return; 
             await fetch(`/employee_platforms/${id}`, { method: 'DELETE' }); 
-            if (fromPlatformView) {
-                loadPlatforms(); 
-            } else if (empId) {
-                viewEmployeeCard(empId); 
-            }
+            if (fromPlatformView) { loadPlatforms(); } else if (empId) { viewEmployeeCard(empId); }
         }
 
         function openPlatformModal() { document.getElementById('platformModal').style.display = 'flex'; }
@@ -1375,7 +1181,7 @@ HTML_PAGE = r"""
             document.getElementById('addEmpPlatformForm').reset();
             const select = document.getElementById('platformSelect');
             select.innerHTML = '<option value="">Выберите площадку...</option>';
-            if(allPlatforms.length === 0) await loadPlatforms();
+            if (allPlatforms.length === 0) await loadPlatforms();
             allPlatforms.forEach(p => { select.innerHTML += `<option value="${p.id}">${p.name}</option>`; });
             document.getElementById('roleSelect').innerHTML = '<option value="">Сначала выберите площадку...</option>';
             document.getElementById('empPlatformModal').style.display = 'flex';
@@ -1390,23 +1196,17 @@ HTML_PAGE = r"""
             if (platform && platform.roles) {
                 const roles = platform.roles.split(',').map(r => r.trim());
                 roles.forEach(role => { if(role) roleSelect.innerHTML += `<option value="${role}">${role}</option>`; });
-            } else {
-                roleSelect.innerHTML += `<option value="Стандартный доступ">Стандартный доступ</option>`;
-            }
+            } else { roleSelect.innerHTML += `<option value="Стандартный доступ">Стандартный доступ</option>`; }
         }
 
         document.getElementById('addEmployeeForm').addEventListener('submit', async (e) => {
             e.preventDefault(); 
-            
             const innInput = document.getElementById('innInput');
             if (innInput.value.length !== 12) return alert('ИНН должен содержать ровно 12 цифр!');
-            
             const lastName = document.getElementById('empLastName').value.trim();
             const firstName = document.getElementById('empFirstName').value.trim();
             const middleName = document.getElementById('empMiddleName').value.trim();
-
             if (!lastName || !firstName) return alert('Заполните Фамилию и Имя!');
-
             const fullName = `${lastName} ${firstName} ${middleName}`.trim();
             const formData = new FormData(e.target); 
             const data = Object.fromEntries(formData.entries());
@@ -1421,16 +1221,13 @@ HTML_PAGE = r"""
                 delete data.new_position;
 
                 const res = await fetch('/employees', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-                
                 if (!res.ok) {
                     const text = await res.text();
-                    throw new Error(`Ошибка сервера: ${res.status}. ${text.substring(0, 100)}`);
+                    throw new Error(`Ошибка сервера: ${res.status}. ${text.substring(0, 150)}`);
                 }
-
                 const result = await res.json(); 
                 if (result.status === 'error') alert(result.message); 
                 else { closeModal('employeeModal'); loadEmployees(); }
-                
             } catch (error) {
                 alert("Не удалось сохранить сотрудника.\n" + error.message);
                 console.error(error);
@@ -1443,17 +1240,20 @@ HTML_PAGE = r"""
             const res = await fetch('/certificates', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
             const result = await res.json(); if (result.status === 'error') alert(result.message); else { closeModal('certModal'); loadCertificates(); if (document.getElementById('viewEmployeeModal').style.display === 'flex') viewEmployeeCard(currentEmployeeId); }
         });
+
         document.getElementById('addMchdForm').addEventListener('submit', async (e) => {
             e.preventDefault(); if (!document.getElementById('mchdRepId').value) return alert('Выберите представителя из выпадающего списка!');
             const formData = new FormData(e.target); const data = Object.fromEntries(formData.entries());
             const res = await fetch('/mchd', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
             const result = await res.json(); if (result.status === 'error') alert(result.message); else { closeModal('mchdModal'); loadMchd(); if (document.getElementById('viewEmployeeModal').style.display === 'flex') viewEmployeeCard(currentEmployeeId); }
         });
+
         document.getElementById('addPlatformForm').addEventListener('submit', async (e) => {
             e.preventDefault(); const data = Object.fromEntries(new FormData(e.target).entries());
             const res = await fetch('/platforms', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
             if (res.ok) { closeModal('platformModal'); loadPlatforms(); }
         });
+
         document.getElementById('addEmpPlatformForm').addEventListener('submit', async (e) => {
             e.preventDefault(); const data = Object.fromEntries(new FormData(e.target).entries());
             const empId = data.employee_id;
@@ -1472,14 +1272,8 @@ HTML_PAGE = r"""
         document.getElementById('addCryptoForm').addEventListener('submit', async (e) => {
             e.preventDefault(); 
             const formData = new FormData(e.target); const data = Object.fromEntries(formData.entries());
-            
-            if (document.getElementById('cryptoIsPerpetual').checked) {
-                data.valid_to = null;
-            }
-            if (data.status === 'свободна') {
-                data.employee_id = null;
-            }
-
+            if (document.getElementById('cryptoIsPerpetual').checked) data.valid_to = null;
+            if (data.status === 'свободна') data.employee_id = null;
             const res = await fetch('/cryptopro', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
             const result = await res.json(); if (result.status === 'error') alert(result.message); else { closeModal('cryptoModal'); loadCryptoPro(); }
         });
@@ -1489,18 +1283,9 @@ HTML_PAGE = r"""
             const tokenId = document.getElementById('assignTokenId').value;
             const empId = parseInt(document.getElementById('assignTokenEmpId').value);
             if (!tokenId) return alert('Выберите токен из списка!');
-
-            const res = await fetch(`/tokens/${tokenId}/assign`, { 
-                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ employee_id: empId }) 
-            });
-            if (res.ok) {
-                closeModal('assignTokenModal');
-                await viewEmployeeCard(empId);
-                loadTokens(); 
-                loadEmployees();
-            } else {
-                alert('Ошибка при закреплении токена');
-            }
+            const res = await fetch(`/tokens/${tokenId}/assign`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ employee_id: empId }) });
+            if (res.ok) { closeModal('assignTokenModal'); await viewEmployeeCard(empId); loadTokens(); loadEmployees(); }
+            else { alert('Ошибка при закреплении токена'); }
         });
 
         document.getElementById('assignCryptoForm').addEventListener('submit', async (e) => {
@@ -1508,17 +1293,9 @@ HTML_PAGE = r"""
             const cryptoId = document.getElementById('assignCryptoId').value;
             const empId = parseInt(document.getElementById('assignCryptoEmpId').value);
             if (!cryptoId) return alert('Выберите лицензию из списка!');
-
-            const res = await fetch(`/cryptopro/${cryptoId}/assign`, { 
-                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ employee_id: empId }) 
-            });
-            if (res.ok) {
-                closeModal('assignCryptoModal');
-                await viewEmployeeCard(empId);
-                loadCryptoPro(); 
-            } else {
-                alert('Ошибка при закреплении лицензии');
-            }
+            const res = await fetch(`/cryptopro/${cryptoId}/assign`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ employee_id: empId }) });
+            if (res.ok) { closeModal('assignCryptoModal'); await viewEmployeeCard(empId); loadCryptoPro(); }
+            else { alert('Ошибка при закреплении лицензии'); }
         });
 
         async function uploadXmlFile(input) {
@@ -1529,6 +1306,7 @@ HTML_PAGE = r"""
                 if (result.status === 'error') alert(result.message); else { alert('Успех! МЧД добавлена.'); loadMchd(); }
             } catch (e) { alert('Ошибка при загрузке файла'); } input.value = '';
         }
+
         function filterTable() {
             const filter = document.getElementById('searchInput').value.toLowerCase();
             document.querySelectorAll('#tableBody tr').forEach(row => { row.style.display = row.innerText.toLowerCase().includes(filter) ? '' : 'none'; });
@@ -1545,30 +1323,12 @@ HTML_PAGE = r"""
         // ИМПОРТ ИЗ EXCEL
         // ==========================================
         const IMPORT_TEMPLATES = {
-            employees: [
-                ['ИНН', 'ФИО', 'Должность', 'Email'],
-                ['770123456789', 'Иванов Иван Иванович', 'Менеджер', 'ivanov@example.com'],
-            ],
-            certificates: [
-                ['ИНН сотрудника', 'Отпечаток', 'Серийный номер', 'Издатель', 'Действует с', 'Действует до'],
-                ['770123456789', 'ABC123DEF456...', '01A2B3C4', 'АО "НПФ"', '01.01.2024', '31.12.2025'],
-            ],
-            mchd: [
-                ['Номер', 'Дата выдачи', 'ИНН доверителя', 'Доверитель', 'ИНН представителя', 'Действует с', 'Действует до', 'Полномочия'],
-                ['UUID-...', '01.01.2024', '5027287864', 'ООО "ПК Инвест-Ба"', '770123456789', '01.01.2024', '31.12.2025', 'Подписание договоров'],
-            ],
-            platforms: [
-                ['Название', 'Ссылка', 'Роли'],
-                ['Сбербанк-АСТ', 'https://utp.sberbank-ast.ru', 'Администратор, Подача заявок'],
-            ],
-            tokens: [
-                ['Название', 'Номер', 'ИНН сотрудника'],
-                ['Рутокен ЭЦП 2.0', '123456789', ''],
-            ],
-            cryptopro: [
-                ['Ключ лицензии', 'Действует до', 'ИНН сотрудника'],
-                ['XXXXX-XXXXX-XXXXX-XXXXX-XXXXX', '31.12.2025', ''],
-            ],
+            employees: [['ИНН', 'ФИО', 'Должность', 'Email'], ['770123456789', 'Иванов Иван Иванович', 'Менеджер', 'ivanov@example.com']],
+            certificates: [['ИНН сотрудника', 'Отпечаток', 'Серийный номер', 'Издатель', 'Действует с', 'Действует до'], ['770123456789', 'ABC123DEF456...', '01A2B3C4', 'АО "НПФ"', '01.01.2024', '31.12.2025']],
+            mchd: [['Номер', 'Дата выдачи', 'ИНН доверителя', 'Доверитель', 'ИНН представителя', 'Действует с', 'Действует до', 'Полномочия'], ['UUID-...', '01.01.2024', '5027287864', 'ООО "ПК Инвест-Ба"', '770123456789', '01.01.2024', '31.12.2025', 'Подписание договоров']],
+            platforms: [['Название', 'Ссылка', 'Роли'], ['Сбербанк-АСТ', 'https://utp.sberbank-ast.ru', 'Администратор, Подача заявок']],
+            tokens: [['Название', 'Номер', 'ИНН сотрудника'], ['Рутокен ЭЦП 2.0', '123456789', '']],
+            cryptopro: [['Ключ лицензии', 'Действует до', 'ИНН сотрудника'], ['XXXXX-XXXXX-XXXXX-XXXXX-XXXXX', '31.12.2025', '']],
         };
 
         function downloadTemplate(type) {
@@ -1578,28 +1338,18 @@ HTML_PAGE = r"""
             const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
-            a.href = url;
-            a.download = `template_${type}.csv`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            a.href = url; a.download = `template_${type}.csv`;
+            document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
         }
 
         async function uploadFile(input, type) {
             if (!input.files || input.files.length === 0) return;
             const resultDiv = document.getElementById('res_' + type);
-            resultDiv.style.display = 'block';
-            resultDiv.className = 'result';
-            resultDiv.textContent = 'Загрузка...';
-
-            const formData = new FormData();
-            formData.append('file', input.files[0]);
-
+            resultDiv.style.display = 'block'; resultDiv.className = 'result'; resultDiv.textContent = 'Загрузка...';
+            const formData = new FormData(); formData.append('file', input.files[0]);
             try {
                 const res = await fetch('/upload/' + type, { method: 'POST', body: formData });
                 const data = await res.json();
-
                 if (data.status === 'ok') {
                     resultDiv.className = 'result ok';
                     let msg = `Успешно: ${data.success || 0}, ошибок: ${data.errors ? data.errors.length : 0}`;
@@ -1608,16 +1358,8 @@ HTML_PAGE = r"""
                         if (data.errors.length > 20) msg += `\n...и ещё ${data.errors.length - 20}`;
                     }
                     resultDiv.textContent = msg;
-                } else {
-                    resultDiv.className = 'result err';
-                    resultDiv.textContent = 'Ошибка: ' + (data.message || 'неизвестная');
-                }
-            } catch (e) {
-                resultDiv.className = 'result err';
-                resultDiv.textContent = 'Ошибка сети: ' + e.message;
-            } finally {
-                input.value = '';
-            }
+                } else { resultDiv.className = 'result err'; resultDiv.textContent = 'Ошибка: ' + (data.message || 'неизвестная'); }
+            } catch (e) { resultDiv.className = 'result err'; resultDiv.textContent = 'Ошибка сети: ' + e.message; } finally { input.value = ''; }
         }
     </script>
 </body>
@@ -1628,9 +1370,6 @@ HTML_PAGE = r"""
 def read_root():
     return HTML_PAGE
 
-# ==========================================
-# ШАБЛОНЫ ДЛЯ СКАЧИВАНИЯ
-# ==========================================
 TEMPLATES = {
     "employees":     ["ИНН", "ФИО", "Должность", "Email"],
     "certificates":  ["ИНН сотрудника", "Отпечаток", "Серийный номер", "Издатель", "Действует с", "Действует до"],
@@ -1673,7 +1412,7 @@ async def get_employees():
 @app.post("/employees")
 async def create_employee(request: Request):
     data = await request.json()
-    inn_str = data.get('inn', '').strip()
+    inn_str = str(data.get('inn', '')).strip()
     if len(inn_str) != 12: return {"status": "error", "message": "ИНН должен содержать ровно 12 цифр!"}
     conn = await get_db_conn()
     try:
@@ -1682,10 +1421,10 @@ async def create_employee(request: Request):
         await conn.execute("""
             INSERT INTO employees (inn, full_name, position, email) 
             VALUES ($1, $2, $3, $4)
-        """, inn_str, data['full_name'].strip(), data.get('position'), data.get('email'))
+        """, inn_str, str(data['full_name']).strip(), data.get('position') or None, data.get('email') or None)
         return {"status": "ok"}
     except Exception as e:
-        return {"status": "error", "message": f"Ошибка: {str(e)}"}
+        return {"status": "error", "message": f"Ошибка БД: {str(e)}"}
     finally:
         await conn.close()
 
@@ -1710,7 +1449,6 @@ async def dismiss_employee(emp_id: int):
             return {"status": "error", "message": f"Нельзя уволить: у сотрудника на руках числятся токены ({active_tokens} шт.). Сначала нажмите 'Вернуть' в карточке."}
 
         await conn.execute("UPDATE cryptopro SET status = 'свободна', employee_id = NULL WHERE employee_id = $1", emp_id)
-
         await conn.execute("UPDATE employees SET status = 'fired', updated_at = now() WHERE id = $1", emp_id)
         return {"status": "ok"}
     except Exception as e:
@@ -1877,9 +1615,6 @@ async def delete_certificate(cert_id: int):
     finally:
         await conn.close()
 
-# ==========================================
-# ИМПОРТ: СЕРТИФИКАТЫ
-# ==========================================
 @app.post("/upload/certificates")
 async def upload_certificates(file: UploadFile = File(...)):
     try:
@@ -1901,13 +1636,10 @@ async def upload_certificates(file: UploadFile = File(...)):
                 thumb = _clean(row['Отпечаток'])
                 vf = _parse_date(row['Действует с'])
                 vt = _parse_date(row['Действует до'])
-                if not emp_inn or not thumb:
-                    errors.append(f"Строка {line}: пустой ИНН/Отпечаток"); continue
-                if not vf or not vt:
-                    errors.append(f"Строка {line}: неверная дата"); continue
+                if not emp_inn or not thumb: errors.append(f"Строка {line}: пустой ИНН/Отпечаток"); continue
+                if not vf or not vt: errors.append(f"Строка {line}: неверная дата"); continue
                 emp_id = await conn.fetchval("SELECT id FROM employees WHERE inn = $1", emp_inn)
-                if not emp_id:
-                    errors.append(f"Строка {line}: сотрудник с ИНН {emp_inn} не найден"); continue
+                if not emp_id: errors.append(f"Строка {line}: сотрудник с ИНН {emp_inn} не найден"); continue
                 serial = _clean(row.get('Серийный номер')) or None
                 issuer = _clean(row.get('Издатель')) or None
                 await conn.execute("""
@@ -2030,9 +1762,6 @@ async def delete_mchd(mchd_id: int):
 async def upload_mchd_xml(file: UploadFile = File(...)):
     return {"status": "error", "message": "Автоматический разбор XML пока в разработке. Пожалуйста, добавьте МЧД вручную или через Excel."}
 
-# ==========================================
-# ИМПОРТ: МЧД
-# ==========================================
 @app.post("/upload/mchd")
 async def upload_mchd(file: UploadFile = File(...)):
     try:
@@ -2183,9 +1912,6 @@ async def delete_employee_platform(ep_id: int):
     finally:
         await conn.close()
 
-# ==========================================
-# ИМПОРТ: ПЛОЩАДКИ
-# ==========================================
 @app.post("/upload/platforms")
 async def upload_platforms(file: UploadFile = File(...)):
     try:
@@ -2202,8 +1928,7 @@ async def upload_platforms(file: UploadFile = File(...)):
             line = idx + 2
             try:
                 name = _clean(row['Название'])
-                if not name:
-                    errors.append(f"Строка {line}: пустое название"); continue
+                if not name: errors.append(f"Строка {line}: пустое название"); continue
                 url = _clean(row.get('Ссылка')) or None
                 roles = _clean(row.get('Роли')) or None
                 await conn.execute("""
@@ -2307,9 +2032,6 @@ async def delete_token(token_id: int):
     finally:
         await conn.close()
 
-# ==========================================
-# ИМПОРТ: ТОКЕНЫ
-# ==========================================
 @app.post("/upload/tokens")
 async def upload_tokens(file: UploadFile = File(...)):
     try:
@@ -2329,8 +2051,7 @@ async def upload_tokens(file: UploadFile = File(...)):
             try:
                 name = _clean(row['Название'])
                 number = _clean(row['Номер'])
-                if not name or not number:
-                    errors.append(f"Строка {line}: пустое название или номер"); continue
+                if not name or not number: errors.append(f"Строка {line}: пустое название или номер"); continue
                 emp_inn = _clean(row.get('ИНН сотрудника'))
                 emp_id = None
                 status = 'свободен'
@@ -2339,8 +2060,7 @@ async def upload_tokens(file: UploadFile = File(...)):
                     if not emp:
                         errors.append(f"Строка {line}: сотрудник с ИНН {emp_inn} не найден, токен загружен как свободный")
                     else:
-                        emp_id = emp['id']
-                        status = 'занят'
+                        emp_id = emp['id']; status = 'занят'
                 await conn.execute("""
                     INSERT INTO tokens (name, number, status, employee_id)
                     VALUES ($1, $2, $3, $4)
@@ -2415,7 +2135,6 @@ async def create_cryptopro(request: Request):
     try:
         valid_to = datetime.strptime(data['valid_to'], '%Y-%m-%d').date() if data.get('valid_to') else None
         emp_id = int(data['employee_id']) if data.get('employee_id') and data['status'] == 'занята' else None
-        
         await conn.execute("""
             INSERT INTO cryptopro (license_key, valid_to, status, employee_id)
             VALUES ($1, $2, $3, $4)
@@ -2461,9 +2180,6 @@ async def delete_cryptopro(crypto_id: int):
     finally:
         await conn.close()
 
-# ==========================================
-# ИМПОРТ: КРИПТОПРО
-# ==========================================
 @app.post("/upload/cryptopro")
 async def upload_cryptopro(file: UploadFile = File(...)):
     try:
@@ -2480,8 +2196,7 @@ async def upload_cryptopro(file: UploadFile = File(...)):
             line = idx + 2
             try:
                 key = _clean(row['Ключ лицензии'])
-                if not key:
-                    errors.append(f"Строка {line}: пустой ключ"); continue
+                if not key: errors.append(f"Строка {line}: пустой ключ"); continue
                 valid_to = _parse_date(row.get('Действует до'))
                 emp_inn = _clean(row.get('ИНН сотрудника'))
                 emp_id = None
@@ -2491,8 +2206,7 @@ async def upload_cryptopro(file: UploadFile = File(...)):
                     if not emp:
                         errors.append(f"Строка {line}: сотрудник с ИНН {emp_inn} не найден, лицензия загружена как свободная")
                     else:
-                        emp_id = emp['id']
-                        status = 'занята'
+                        emp_id = emp['id']; status = 'занята'
                 await conn.execute("""
                     INSERT INTO cryptopro (license_key, valid_to, status, employee_id)
                     VALUES ($1, $2, $3, $4)
