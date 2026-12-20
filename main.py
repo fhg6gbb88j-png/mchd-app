@@ -3,7 +3,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 import os, io, ssl, asyncpg, pandas as pd
 from contextlib import asynccontextmanager
 from datetime import datetime, date
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, unquote
 
 INIT_SQL = """
 CREATE TABLE IF NOT EXISTS platforms (id BIGSERIAL PRIMARY KEY,name VARCHAR(200) NOT NULL UNIQUE,url VARCHAR(500),roles TEXT,created_at TIMESTAMPTZ DEFAULT now());
@@ -19,38 +19,63 @@ CREATE TABLE IF NOT EXISTS cryptopro (id BIGSERIAL PRIMARY KEY,license_key VARCH
 ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'свободна';
 """
 
-def _clean_db_url() -> str:
-    raw = os.getenv("DATABASE_URL")
-    if not raw: raise RuntimeError("DATABASE_URL не задан!")
-    raw = raw.strip().strip('"').strip("'").replace("\n","").replace("\r","").strip()
-    if raw.startswith("postgres://"): raw = raw.replace("postgres://","postgresql://",1)
-    p = urlparse(raw); q = parse_qs(p.query)
-    for k in list(q.keys()):
-        if k.lower() in ("sslmode","ssl","connection_limit"): q.pop(k,None)
-    return urlunparse(p._replace(query=urlencode(q,doseq=True)))
+def _parse_db() -> dict:
+    raw = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
+    if not raw:
+        raise RuntimeError("DATABASE_URL не задан в настройках приложения ONREZA!")
+    if raw.startswith("postgres://"):
+        raw = raw.replace("postgres://", "postgresql://", 1)
+    p = urlparse(raw)
+    return {
+        "host": p.hostname,
+        "port": p.port or 5432,
+        "user": unquote(p.username or ""),
+        "password": unquote(p.password or ""),
+        "database": p.path.lstrip("/") or None,
+    }
 
-@asynccontextmanager
-async def db_conn():
-    clean_url = _clean_db_url()
+def _ssl_ctx():
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    conn = None
+    return ctx
+
+async def _try_connect():
+    p = _parse_db()
+    methods = [
+        ("ssl_ctx",    {"ssl": _ssl_ctx()}),
+        ("ssl_true",   {"ssl": True}),
+        ("direct_tls", {"ssl": _ssl_ctx(), "direct_tls": True}),
+    ]
+    last = None
+    for name, extra in methods:
+        try:
+            kw = dict(host=p["host"], port=p["port"], user=p["user"],
+                      password=p["password"], database=p["database"], timeout=15)
+            kw.update(extra)
+            conn = await asyncpg.connect(**kw)
+            print(f"✅ Подключение к БД методом {name} (host={p['host']})", flush=True)
+            return conn, p, name
+        except Exception as e:
+            last = e
+            print(f"⚠️ Метод {name} не сработал: {type(e).__name__}: {e}", flush=True)
+    raise last
+
+@asynccontextmanager
+async def db_conn():
+    conn, _, _ = await _try_connect()
     try:
-        conn = await asyncpg.connect(clean_url, ssl=ctx)
         yield conn
     finally:
-        if conn: await conn.close()
+        await conn.close()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        p = urlparse(_clean_db_url())
-        print(f"🔍 DB host={p.hostname} port={p.port} db={p.path.lstrip('/')} user={p.username} ssl=SSLContext(CERT_NONE)", flush=True)
-        if p.hostname in ("localhost","127.0.0.1"):
-            print("⚠️ DATABASE_URL указывает на localhost — проверьте интеграции/переменные ONREZA!", flush=True)
-        async with db_conn() as conn:
-            await conn.execute(INIT_SQL)
+        conn, p, method = await _try_connect()
+        print(f"🔍 DB host={p['host']} port={p['port']} db={p['database']} user={p['user']} method={method}", flush=True)
+        await conn.execute(INIT_SQL)
+        await conn.close()
         print("✅ БД подключена и таблицы созданы!", flush=True)
     except Exception as e:
         print(f"❌ ОШИБКА БД: {type(e).__name__}: {e}", flush=True)
@@ -58,22 +83,60 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="EP & MCHD Registry", lifespan=lifespan)
 
+@app.get("/debug/db")
+async def debug_db():
+    try:
+        p = _parse_db()
+    except Exception as e:
+        return {"error": str(e)}
+    out = {"host": p["host"], "port": p["port"], "user": p["user"],
+           "database": p["database"], "results": []}
+    ctx = _ssl_ctx()
+    for name, extra in [
+        ("ssl_ctx",    {"ssl": ctx}),
+        ("ssl_true",   {"ssl": True}),
+        ("direct_tls", {"ssl": ctx, "direct_tls": True}),
+        ("no_ssl",     {}),
+    ]:
+        try:
+            kw = dict(host=p["host"], port=p["port"], user=p["user"],
+                      password=p["password"], database=p["database"], timeout=10)
+            kw.update(extra)
+            conn = await asyncpg.connect(**kw)
+            dbname = await conn.fetchval("SELECT current_database()")
+            await conn.close()
+            out["results"].append({"method": name, "ok": True, "db": dbname})
+        except Exception as e:
+            out["results"].append({"method": name, "ok": False,
+                                   "error": f"{type(e).__name__}: {e}"})
+    return out
+
 def _read_excel(b: bytes) -> pd.DataFrame:
-    df = pd.read_excel(io.BytesIO(b), dtype=str); df.columns = df.columns.astype(str).str.strip(); return df.fillna('')
-def _clean(v) -> str: return '' if v is None or (isinstance(v,float) and pd.isna(v)) else str(v).strip()
+    df = pd.read_excel(io.BytesIO(b), dtype=str)
+    df.columns = df.columns.astype(str).str.strip()
+    return df.fillna('')
+
+def _clean(v) -> str:
+    return '' if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+
 def _parse_date(v) -> date | None:
     s = _clean(v)
     if not s: return None
-    for f in ('%Y-%m-%d','%d.%m.%Y','%d/%m/%Y','%Y/%m/%d'):
-        try: return datetime.strptime(s,f).date()
+    for f in ('%Y-%m-%d', '%d.%m.%Y', '%d/%m/%Y', '%Y/%m/%d'):
+        try: return datetime.strptime(s, f).date()
         except ValueError: pass
-    try: return pd.to_datetime(s,dayfirst=True).date()
+    try: return pd.to_datetime(s, dayfirst=True).date()
     except Exception: return None
+
 def _excel_response(df: pd.DataFrame, fn: str) -> StreamingResponse:
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine='openpyxl') as w: df.to_excel(w,index=False)
+    with pd.ExcelWriter(buf, engine='openpyxl') as w: df.to_excel(w, index=False)
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition":f"attachment; filename={fn}"})
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fn}"}
+    )
 
 HTML_PAGE = r"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>Учет ЭП и МЧД</title><style>
 body{font-family:'Segoe UI',Tahoma,sans-serif;margin:0;padding:20px;background:#f0f2f5;color:#333}.container{max-width:1200px;margin:0 auto}
@@ -337,177 +400,225 @@ async function uploadFile(inp,type){if(!inp.files.length)return;const d=document
 @app.get("/", response_class=HTMLResponse)
 def read_root(): return HTML_PAGE
 
-TEMPLATES={"employees":["ИНН","ФИО","Должность","Email"],"certificates":["ИНН сотрудника","Отпечаток","Серийный номер","Издатель","Действует с","Действует до"],"mchd":["Номер","Дата выдачи","ИНН доверителя","Доверитель","ИНН представителя","Действует с","Действует до","Полномочия"],"platforms":["Название","Ссылка","Роли"],"tokens":["Название","Номер","ИНН сотрудника"],"cryptopro":["Ключ лицензии","Действует до","ИНН сотрудника"]}
+TEMPLATES = {
+    "employees": ["ИНН", "ФИО", "Должность", "Email"],
+    "certificates": ["ИНН сотрудника", "Отпечаток", "Серийный номер", "Издатель", "Действует с", "Действует до"],
+    "mchd": ["Номер", "Дата выдачи", "ИНН доверителя", "Доверитель", "ИНН представителя", "Действует с", "Действует до", "Полномочия"],
+    "platforms": ["Название", "Ссылка", "Роли"],
+    "tokens": ["Название", "Номер", "ИНН сотрудника"],
+    "cryptopro": ["Ключ лицензии", "Действует до", "ИНН сотрудника"],
+}
 
 @app.get("/templates/{template_type}")
 async def download_template(template_type: str):
-    cols=TEMPLATES.get(template_type)
-    if not cols: return {"status":"error","message":"Неизвестный шаблон"}
-    return _excel_response(pd.DataFrame([cols],columns=cols),f"template_{template_type}.xlsx")
+    cols = TEMPLATES.get(template_type)
+    if not cols: return {"status": "error", "message": "Неизвестный шаблон"}
+    return _excel_response(pd.DataFrame([cols], columns=cols), f"template_{template_type}.xlsx")
 
 @app.get("/employees")
 async def get_employees():
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT e.id,e.inn,e.full_name,e.position,e.status,CASE WHEN EXISTS(SELECT 1 FROM tokens t WHERE t.employee_id=e.id) THEN TRUE ELSE FALSE END AS has_tokens FROM employees e ORDER BY CASE WHEN e.status='active' THEN 1 ELSE 2 END ASC,e.full_name ASC")
+            rows = await conn.fetch("SELECT e.id,e.inn,e.full_name,e.position,e.status,CASE WHEN EXISTS(SELECT 1 FROM tokens t WHERE t.employee_id=e.id) THEN TRUE ELSE FALSE END AS has_tokens FROM employees e ORDER BY CASE WHEN e.status='active' THEN 1 ELSE 2 END ASC,e.full_name ASC")
             return [dict(r) for r in rows]
-    except Exception as e: print(f"Ошибка /employees: {e}",flush=True); return []
+    except Exception as e:
+        print(f"Ошибка /employees: {type(e).__name__}: {e}", flush=True)
+        return []
 
 @app.post("/employees")
 async def create_employee(request: Request):
     try:
-        data=await request.json(); inn=str(data.get('inn','')).strip()
-        if len(inn)!=12: return {"status":"error","message":"ИНН должен содержать ровно 12 цифр!"}
+        data = await request.json(); inn = str(data.get('inn','')).strip()
+        if len(inn) != 12: return {"status":"error","message":"ИНН должен содержать ровно 12 цифр!"}
         async with db_conn() as conn:
-            if await conn.fetchval("SELECT id FROM employees WHERE inn=$1",inn): return {"status":"error","message":"Сотрудник с таким ИНН уже есть!"}
-            await conn.execute("INSERT INTO employees(inn,full_name,position,email) VALUES($1,$2,$3,$4)",inn,str(data['full_name']).strip(),data.get('position') or None,data.get('email') or None)
+            if await conn.fetchval("SELECT id FROM employees WHERE inn=$1", inn):
+                return {"status":"error","message":"Сотрудник с таким ИНН уже есть!"}
+            await conn.execute("INSERT INTO employees(inn,full_name,position,email) VALUES($1,$2,$3,$4)",
+                inn, str(data['full_name']).strip(), data.get('position') or None, data.get('email') or None)
             return {"status":"ok"}
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {str(e)}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {type(e).__name__}: {e}"}
 
 @app.post("/employees/{emp_id}/dismiss")
 async def dismiss_employee(emp_id: int):
     try:
         async with db_conn() as conn:
-            for sql,msg in [("SELECT COUNT(*) FROM certificates WHERE employee_id=$1 AND status='active'","действующие сертификаты"),("SELECT COUNT(*) FROM mchd WHERE representative_id=$1 AND status='active'","действующие МЧД"),("SELECT COUNT(*) FROM employee_platforms WHERE employee_id=$1","доступы к площадкам"),("SELECT COUNT(*) FROM tokens WHERE employee_id=$1","токены")]:
-                c=await conn.fetchval(sql,emp_id)
-                if c>0: return {"status":"error","message":f"Нельзя уволить: есть {msg} ({c} шт.)."}
-            await conn.execute("UPDATE cryptopro SET status='свободна',employee_id=NULL WHERE employee_id=$1",emp_id)
-            await conn.execute("UPDATE employees SET status='fired',updated_at=now() WHERE id=$1",emp_id)
+            for sql, msg in [
+                ("SELECT COUNT(*) FROM certificates WHERE employee_id=$1 AND status='active'","действующие сертификаты"),
+                ("SELECT COUNT(*) FROM mchd WHERE representative_id=$1 AND status='active'","действующие МЧД"),
+                ("SELECT COUNT(*) FROM employee_platforms WHERE employee_id=$1","доступы к площадкам"),
+                ("SELECT COUNT(*) FROM tokens WHERE employee_id=$1","токены"),
+            ]:
+                c = await conn.fetchval(sql, emp_id)
+                if c > 0: return {"status":"error","message":f"Нельзя уволить: есть {msg} ({c} шт.)."}
+            await conn.execute("UPDATE cryptopro SET status='свободна',employee_id=NULL WHERE employee_id=$1", emp_id)
+            await conn.execute("UPDATE employees SET status='fired',updated_at=now() WHERE id=$1", emp_id)
             return {"status":"ok"}
-    except Exception as e: return {"status":"error","message":str(e)}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка: {e}"}
 
 @app.post("/upload/employees")
 async def upload_employees(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    if "ИНН" not in df.columns or "ФИО" not in df.columns: return {"status":"error","message":"Нужны колонки ИНН и ФИО"}
-    success,errors=0,[]
+    if "ИНН" not in df.columns or "ФИО" not in df.columns:
+        return {"status":"error","message":"Нужны колонки ИНН и ФИО"}
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    inn,name=_clean(row['ИНН']),_clean(row['ФИО'])
-                    if len(inn)!=12 or not name: errors.append(f"Строка {line}: неверный ИНН/ФИО"); continue
-                    await conn.execute("INSERT INTO employees(inn,full_name,position,email) VALUES($1,$2,$3,$4) ON CONFLICT(inn) DO UPDATE SET full_name=EXCLUDED.full_name,position=EXCLUDED.position,email=COALESCE(EXCLUDED.email,employees.email),updated_at=now()",inn,name,_clean(row.get('Должность')) or None,_clean(row.get('Email')) or None)
-                    success+=1
+                    inn, name = _clean(row['ИНН']), _clean(row['ФИО'])
+                    if len(inn) != 12 or not name: errors.append(f"Строка {line}: неверный ИНН/ФИО"); continue
+                    await conn.execute("INSERT INTO employees(inn,full_name,position,email) VALUES($1,$2,$3,$4) ON CONFLICT(inn) DO UPDATE SET full_name=EXCLUDED.full_name,position=EXCLUDED.position,email=COALESCE(EXCLUDED.email,employees.email),updated_at=now()",
+                        inn, name, _clean(row.get('Должность')) or None, _clean(row.get('Email')) or None)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
 
 @app.get("/positions")
 async def get_positions():
     try:
-        async with db_conn() as conn: return [dict(r) for r in await conn.fetch("SELECT id,name FROM positions ORDER BY name")]
-    except Exception as e: print(f"Ошибка /positions: {e}",flush=True); return []
+        async with db_conn() as conn:
+            return [dict(r) for r in await conn.fetch("SELECT id,name FROM positions ORDER BY name")]
+    except Exception as e:
+        print(f"Ошибка /positions: {type(e).__name__}: {e}", flush=True)
+        return []
 
 @app.post("/positions")
 async def create_position(request: Request):
     try:
-        data=await request.json()
-        async with db_conn() as conn: await conn.execute("INSERT INTO positions(name) VALUES($1) ON CONFLICT DO NOTHING",data['name'].strip())
+        data = await request.json()
+        async with db_conn() as conn:
+            await conn.execute("INSERT INTO positions(name) VALUES($1) ON CONFLICT DO NOTHING", data['name'].strip())
         return {"status":"ok"}
-    except Exception as e: return {"status":"error","message":str(e)}
+    except Exception as e:
+        return {"status":"error","message":str(e)}
 
 @app.get("/certificates")
 async def get_certificates():
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT c.id,c.thumbprint,c.issuer,c.valid_from,c.valid_to,c.status,e.id AS employee_id,e.full_name FROM certificates c JOIN employees e ON c.employee_id=e.id ORDER BY CASE WHEN c.status='active' THEN 1 ELSE 2 END ASC,c.valid_to ASC")
+            rows = await conn.fetch("SELECT c.id,c.thumbprint,c.issuer,c.valid_from,c.valid_to,c.status,e.id AS employee_id,e.full_name FROM certificates c JOIN employees e ON c.employee_id=e.id ORDER BY CASE WHEN c.status='active' THEN 1 ELSE 2 END ASC,c.valid_to ASC")
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {}),**({'valid_from':r['valid_from'].strftime('%Y-%m-%d')} if r['valid_from'] else {})} for r in rows]
-    except Exception as e: print(f"Ошибка /certificates: {e}",flush=True); return []
+    except Exception as e:
+        print(f"Ошибка /certificates: {e}", flush=True); return []
 
 @app.get("/employees/{emp_id}/certificates")
 async def get_employee_certificates(emp_id: int):
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT id,thumbprint,issuer,valid_from,valid_to,status FROM certificates WHERE employee_id=$1 ORDER BY CASE WHEN status='active' THEN 1 ELSE 2 END ASC,valid_to ASC",emp_id)
+            rows = await conn.fetch("SELECT id,thumbprint,issuer,valid_from,valid_to,status FROM certificates WHERE employee_id=$1 ORDER BY CASE WHEN status='active' THEN 1 ELSE 2 END ASC,valid_to ASC", emp_id)
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {}),**({'valid_from':r['valid_from'].strftime('%Y-%m-%d')} if r['valid_from'] else {})} for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.post("/certificates")
 async def create_certificate(request: Request):
     try:
-        data=await request.json()
+        data = await request.json()
         async with db_conn() as conn:
-            if await conn.fetchval("SELECT status FROM employees WHERE id=$1",int(data['employee_id']))=='fired': return {"status":"error","message":"Нельзя добавить сертификат уволенному!"}
-            await conn.execute("INSERT INTO certificates(employee_id,thumbprint,serial_number,issuer,valid_from,valid_to) VALUES($1,$2,$3,$4,$5,$6)",int(data['employee_id']),data['thumbprint'].strip(),data.get('serial_number'),data.get('issuer'),datetime.strptime(data['valid_from'],'%Y-%m-%d').date(),datetime.strptime(data['valid_to'],'%Y-%m-%d').date())
+            if await conn.fetchval("SELECT status FROM employees WHERE id=$1", int(data['employee_id'])) == 'fired':
+                return {"status":"error","message":"Нельзя добавить сертификат уволенному!"}
+            await conn.execute("INSERT INTO certificates(employee_id,thumbprint,serial_number,issuer,valid_from,valid_to) VALUES($1,$2,$3,$4,$5,$6)",
+                int(data['employee_id']), data['thumbprint'].strip(), data.get('serial_number'), data.get('issuer'),
+                datetime.strptime(data['valid_from'],'%Y-%m-%d').date(), datetime.strptime(data['valid_to'],'%Y-%m-%d').date())
             return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Такой отпечаток уже есть!"}
-    except Exception as e: return {"status":"error","message":str(e)}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Такой отпечаток уже есть!"}
+    except Exception as e:
+        return {"status":"error","message":str(e)}
 
 @app.post("/certificates/{cert_id}/revoke")
 async def revoke_certificate(cert_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("UPDATE certificates SET status='revoked' WHERE id=$1",cert_id)
+        async with db_conn() as conn:
+            await conn.execute("UPDATE certificates SET status='revoked' WHERE id=$1", cert_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/certificates/{cert_id}")
 async def delete_certificate(cert_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM certificates WHERE id=$1",cert_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM certificates WHERE id=$1", cert_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/upload/certificates")
 async def upload_certificates(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    success,errors=0,[]
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    inn,thumb=_clean(row['ИНН сотрудника']),_clean(row['Отпечаток']); vf,vt=_parse_date(row['Действует с']),_parse_date(row['Действует до'])
-                    if not inn or not thumb or not vf or not vt: errors.append(f"Строка {line}: неполные данные"); continue
-                    eid=await conn.fetchval("SELECT id FROM employees WHERE inn=$1",inn)
+                    inn, thumb = _clean(row['ИНН сотрудника']), _clean(row['Отпечаток'])
+                    vf, vt = _parse_date(row['Действует с']), _parse_date(row['Действует до'])
+                    if not inn or not thumb or not vf or not vt:
+                        errors.append(f"Строка {line}: неполные данные"); continue
+                    eid = await conn.fetchval("SELECT id FROM employees WHERE inn=$1", inn)
                     if not eid: errors.append(f"Строка {line}: сотрудник {inn} не найден"); continue
-                    await conn.execute("INSERT INTO certificates(employee_id,thumbprint,serial_number,issuer,valid_from,valid_to) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(thumbprint) DO UPDATE SET employee_id=EXCLUDED.employee_id,serial_number=EXCLUDED.serial_number,issuer=EXCLUDED.issuer,valid_from=EXCLUDED.valid_from,valid_to=EXCLUDED.valid_to,status='active',updated_at=now()",eid,thumb,_clean(row.get('Серийный номер')) or None,_clean(row.get('Издатель')) or None,vf,vt)
-                    success+=1
+                    await conn.execute("INSERT INTO certificates(employee_id,thumbprint,serial_number,issuer,valid_from,valid_to) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(thumbprint) DO UPDATE SET employee_id=EXCLUDED.employee_id,serial_number=EXCLUDED.serial_number,issuer=EXCLUDED.issuer,valid_from=EXCLUDED.valid_from,valid_to=EXCLUDED.valid_to,status='active',updated_at=now()",
+                        eid, thumb, _clean(row.get('Серийный номер')) or None, _clean(row.get('Издатель')) or None, vf, vt)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
 
 @app.get("/mchd")
 async def get_mchd():
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT m.id,m.number,m.issue_date,m.principal_inn,m.principal_name,m.representative_id,m.representative_inn,m.valid_to,m.status,e.full_name AS representative_full_name FROM mchd m LEFT JOIN employees e ON m.representative_id=e.id ORDER BY CASE WHEN m.status='active' THEN 1 ELSE 2 END ASC,m.valid_to ASC")
+            rows = await conn.fetch("SELECT m.id,m.number,m.issue_date,m.principal_inn,m.principal_name,m.representative_id,m.representative_inn,m.valid_to,m.status,e.full_name AS representative_full_name FROM mchd m LEFT JOIN employees e ON m.representative_id=e.id ORDER BY CASE WHEN m.status='active' THEN 1 ELSE 2 END ASC,m.valid_to ASC")
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {}),**({'issue_date':r['issue_date'].strftime('%Y-%m-%d')} if r['issue_date'] else {})} for r in rows]
-    except Exception as e: print(f"Ошибка /mchd: {e}",flush=True); return []
+    except Exception as e:
+        print(f"Ошибка /mchd: {e}", flush=True); return []
 
 @app.get("/employees/{emp_id}/mchd")
 async def get_employee_mchd(emp_id: int):
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT id,number,principal_name,principal_inn,valid_to,status FROM mchd WHERE representative_id=$1 ORDER BY CASE WHEN status='active' THEN 1 ELSE 2 END ASC,valid_to ASC",emp_id)
+            rows = await conn.fetch("SELECT id,number,principal_name,principal_inn,valid_to,status FROM mchd WHERE representative_id=$1 ORDER BY CASE WHEN status='active' THEN 1 ELSE 2 END ASC,valid_to ASC", emp_id)
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {})} for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.post("/mchd")
 async def create_mchd(request: Request):
     try:
-        data=await request.json()
+        data = await request.json()
         async with db_conn() as conn:
-            if await conn.fetchval("SELECT status FROM employees WHERE id=$1",int(data['representative_id']))=='fired': return {"status":"error","message":"Нельзя выдать МЧД уволенному!"}
-            await conn.execute("INSERT INTO mchd(number,issue_date,principal_inn,principal_name,representative_id,representative_inn,representative_name,valid_from,valid_to,authority_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",data['number'].strip(),datetime.strptime(data['issue_date'],'%Y-%m-%d').date(),data['principal_inn'],data.get('principal_name'),int(data['representative_id']),data['representative_inn'],data.get('representative_name'),datetime.strptime(data['valid_from'],'%Y-%m-%d').date(),datetime.strptime(data['valid_to'],'%Y-%m-%d').date(),data.get('authority_text'))
+            if await conn.fetchval("SELECT status FROM employees WHERE id=$1", int(data['representative_id'])) == 'fired':
+                return {"status":"error","message":"Нельзя выдать МЧД уволенному!"}
+            await conn.execute("INSERT INTO mchd(number,issue_date,principal_inn,principal_name,representative_id,representative_inn,representative_name,valid_from,valid_to,authority_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                data['number'].strip(), datetime.strptime(data['issue_date'],'%Y-%m-%d').date(),
+                data['principal_inn'], data.get('principal_name'), int(data['representative_id']),
+                data['representative_inn'], data.get('representative_name'),
+                datetime.strptime(data['valid_from'],'%Y-%m-%d').date(), datetime.strptime(data['valid_to'],'%Y-%m-%d').date(),
+                data.get('authority_text'))
             return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Такая МЧД уже есть!"}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Такая МЧД уже есть!"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/mchd/{mchd_id}/revoke")
 async def revoke_mchd(mchd_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("UPDATE mchd SET status='revoked' WHERE id=$1",mchd_id)
+        async with db_conn() as conn:
+            await conn.execute("UPDATE mchd SET status='revoked' WHERE id=$1", mchd_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/mchd/{mchd_id}")
 async def delete_mchd(mchd_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM mchd WHERE id=$1",mchd_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM mchd WHERE id=$1", mchd_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
@@ -517,43 +628,52 @@ async def upload_mchd_xml(file: UploadFile = File(...)):
 
 @app.post("/upload/mchd")
 async def upload_mchd(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    success,errors=0,[]
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    num,iss=_clean(row['Номер']),_parse_date(row['Дата выдачи']); pinn,rinn=_clean(row['ИНН доверителя']),_clean(row['ИНН представителя']); vf,vt=_parse_date(row['Действует с']),_parse_date(row['Действует до'])
-                    if not num or not iss or not pinn or not rinn or not vf or not vt: errors.append(f"Строка {line}: неполные данные"); continue
-                    rep=await conn.fetchrow("SELECT id,full_name FROM employees WHERE inn=$1",rinn)
+                    num, iss = _clean(row['Номер']), _parse_date(row['Дата выдачи'])
+                    pinn, rinn = _clean(row['ИНН доверителя']), _clean(row['ИНН представителя'])
+                    vf, vt = _parse_date(row['Действует с']), _parse_date(row['Действует до'])
+                    if not num or not iss or not pinn or not rinn or not vf or not vt:
+                        errors.append(f"Строка {line}: неполные данные"); continue
+                    rep = await conn.fetchrow("SELECT id,full_name FROM employees WHERE inn=$1", rinn)
                     if not rep: errors.append(f"Строка {line}: представитель {rinn} не найден"); continue
-                    await conn.execute("INSERT INTO mchd(number,issue_date,principal_inn,principal_name,representative_id,representative_inn,representative_name,valid_from,valid_to,authority_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(number,issue_date,principal_inn) DO UPDATE SET principal_name=COALESCE(EXCLUDED.principal_name,mchd.principal_name),representative_id=EXCLUDED.representative_id,representative_inn=EXCLUDED.representative_inn,representative_name=EXCLUDED.representative_name,valid_from=EXCLUDED.valid_from,valid_to=EXCLUDED.valid_to,authority_text=COALESCE(EXCLUDED.authority_text,mchd.authority_text),status='active',updated_at=now()",num,iss,pinn,_clean(row.get('Доверитель')) or None,rep['id'],rinn,rep['full_name'],vf,vt,_clean(row.get('Полномочия')) or None)
-                    success+=1
+                    await conn.execute("INSERT INTO mchd(number,issue_date,principal_inn,principal_name,representative_id,representative_inn,representative_name,valid_from,valid_to,authority_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(number,issue_date,principal_inn) DO UPDATE SET principal_name=COALESCE(EXCLUDED.principal_name,mchd.principal_name),representative_id=EXCLUDED.representative_id,representative_inn=EXCLUDED.representative_inn,representative_name=EXCLUDED.representative_name,valid_from=EXCLUDED.valid_from,valid_to=EXCLUDED.valid_to,authority_text=COALESCE(EXCLUDED.authority_text,mchd.authority_text),status='active',updated_at=now()",
+                        num, iss, pinn, _clean(row.get('Доверитель')) or None, rep['id'], rinn, rep['full_name'], vf, vt, _clean(row.get('Полномочия')) or None)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
 
 @app.get("/platforms")
 async def get_platforms():
     try:
-        async with db_conn() as conn: return [dict(r) for r in await conn.fetch("SELECT id,name,url,roles FROM platforms ORDER BY name")]
-    except Exception as e: return []
+        async with db_conn() as conn:
+            return [dict(r) for r in await conn.fetch("SELECT id,name,url,roles FROM platforms ORDER BY name")]
+    except Exception: return []
 
 @app.post("/platforms")
 async def create_platform(request: Request):
     try:
-        data=await request.json()
-        async with db_conn() as conn: await conn.execute("INSERT INTO platforms(name,url,roles) VALUES($1,$2,$3)",data['name'].strip(),data.get('url'),data.get('roles'))
+        data = await request.json()
+        async with db_conn() as conn:
+            await conn.execute("INSERT INTO platforms(name,url,roles) VALUES($1,$2,$3)", data['name'].strip(), data.get('url'), data.get('roles'))
         return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Площадка уже есть!"}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Площадка уже есть!"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/platforms/{platform_id}")
 async def delete_platform(platform_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM platforms WHERE id=$1",platform_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM platforms WHERE id=$1", platform_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
@@ -561,202 +681,231 @@ async def delete_platform(platform_id: int):
 async def get_employee_platforms(emp_id: int):
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT ep.id,ep.role,p.name AS platform_name FROM employee_platforms ep JOIN platforms p ON ep.platform_id=p.id WHERE ep.employee_id=$1",emp_id)
+            rows = await conn.fetch("SELECT ep.id,ep.role,p.name AS platform_name FROM employee_platforms ep JOIN platforms p ON ep.platform_id=p.id WHERE ep.employee_id=$1", emp_id)
             return [dict(r) for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.get("/platforms/{platform_id}/employees")
 async def get_platform_employees(platform_id: int):
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT ep.id,ep.role,e.id AS employee_id,e.full_name FROM employee_platforms ep JOIN employees e ON ep.employee_id=e.id WHERE ep.platform_id=$1",platform_id)
+            rows = await conn.fetch("SELECT ep.id,ep.role,e.id AS employee_id,e.full_name FROM employee_platforms ep JOIN employees e ON ep.employee_id=e.id WHERE ep.platform_id=$1", platform_id)
             return [dict(r) for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.post("/employee_platforms")
 async def create_employee_platform(request: Request):
     try:
-        data=await request.json()
+        data = await request.json()
         async with db_conn() as conn:
-            if await conn.fetchval("SELECT status FROM employees WHERE id=$1",int(data['employee_id']))=='fired': return {"status":"error","message":"Нельзя выдать доступ уволенному!"}
-            await conn.execute("INSERT INTO employee_platforms(employee_id,platform_id,role) VALUES($1,$2,$3)",int(data['employee_id']),int(data['platform_id']),data.get('role') or None)
+            if await conn.fetchval("SELECT status FROM employees WHERE id=$1", int(data['employee_id'])) == 'fired':
+                return {"status":"error","message":"Нельзя выдать доступ уволенному!"}
+            await conn.execute("INSERT INTO employee_platforms(employee_id,platform_id,role) VALUES($1,$2,$3)",
+                int(data['employee_id']), int(data['platform_id']), data.get('role') or None)
             return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Доступ уже есть!"}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Доступ уже есть!"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/employee_platforms/{ep_id}")
 async def delete_employee_platform(ep_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM employee_platforms WHERE id=$1",ep_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM employee_platforms WHERE id=$1", ep_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/upload/platforms")
 async def upload_platforms(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    success,errors=0,[]
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    name=_clean(row['Название'])
+                    name = _clean(row['Название'])
                     if not name: errors.append(f"Строка {line}: пустое название"); continue
-                    await conn.execute("INSERT INTO platforms(name,url,roles) VALUES($1,$2,$3) ON CONFLICT(name) DO UPDATE SET url=COALESCE(EXCLUDED.url,platforms.url),roles=COALESCE(EXCLUDED.roles,platforms.roles)",name,_clean(row.get('Ссылка')) or None,_clean(row.get('Роли')) or None)
-                    success+=1
+                    await conn.execute("INSERT INTO platforms(name,url,roles) VALUES($1,$2,$3) ON CONFLICT(name) DO UPDATE SET url=COALESCE(EXCLUDED.url,platforms.url),roles=COALESCE(EXCLUDED.roles,platforms.roles)",
+                        name, _clean(row.get('Ссылка')) or None, _clean(row.get('Роли')) or None)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
 
 @app.get("/tokens")
 async def get_tokens():
     try:
-        async with db_conn() as conn: return [dict(r) for r in await conn.fetch("SELECT t.id,t.name,t.number,t.status,e.full_name FROM tokens t LEFT JOIN employees e ON t.employee_id=e.id ORDER BY t.name")]
-    except Exception as e: return []
+        async with db_conn() as conn:
+            return [dict(r) for r in await conn.fetch("SELECT t.id,t.name,t.number,t.status,e.full_name FROM tokens t LEFT JOIN employees e ON t.employee_id=e.id ORDER BY t.name")]
+    except Exception: return []
 
 @app.get("/tokens/free")
 async def get_free_tokens():
     try:
-        async with db_conn() as conn: return [dict(r) for r in await conn.fetch("SELECT id,name,number FROM tokens WHERE status='свободен' ORDER BY number")]
-    except Exception as e: return []
+        async with db_conn() as conn:
+            return [dict(r) for r in await conn.fetch("SELECT id,name,number FROM tokens WHERE status='свободен' ORDER BY number")]
+    except Exception: return []
 
 @app.get("/employees/{emp_id}/tokens")
 async def get_employee_tokens(emp_id: int):
     try:
-        async with db_conn() as conn: return [dict(r) for r in await conn.fetch("SELECT id,name,number,status FROM tokens WHERE employee_id=$1",emp_id)]
-    except Exception as e: return []
+        async with db_conn() as conn:
+            return [dict(r) for r in await conn.fetch("SELECT id,name,number,status FROM tokens WHERE employee_id=$1", emp_id)]
+    except Exception: return []
 
 @app.post("/tokens")
 async def create_token(request: Request):
     try:
-        data=await request.json()
-        async with db_conn() as conn: await conn.execute("INSERT INTO tokens(name,number,status,employee_id) VALUES($1,$2,$3,$4)",data['name'].strip(),data['number'].strip(),data['status'],int(data['employee_id']) if data.get('employee_id') else None)
+        data = await request.json()
+        async with db_conn() as conn:
+            await conn.execute("INSERT INTO tokens(name,number,status,employee_id) VALUES($1,$2,$3,$4)",
+                data['name'].strip(), data['number'].strip(), data['status'],
+                int(data['employee_id']) if data.get('employee_id') else None)
         return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Токен с таким номером уже есть!"}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Токен с таким номером уже есть!"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/tokens/{token_id}/assign")
 async def assign_token(token_id: int, request: Request):
     try:
-        data=await request.json()
-        async with db_conn() as conn: await conn.execute("UPDATE tokens SET status='занят',employee_id=$1 WHERE id=$2",int(data['employee_id']),token_id)
+        data = await request.json()
+        async with db_conn() as conn:
+            await conn.execute("UPDATE tokens SET status='занят',employee_id=$1 WHERE id=$2", int(data['employee_id']), token_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/tokens/{token_id}/return")
 async def return_token(token_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("UPDATE tokens SET status='свободен',employee_id=NULL WHERE id=$1",token_id)
+        async with db_conn() as conn:
+            await conn.execute("UPDATE tokens SET status='свободен',employee_id=NULL WHERE id=$1", token_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/tokens/{token_id}")
 async def delete_token(token_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM tokens WHERE id=$1",token_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM tokens WHERE id=$1", token_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/upload/tokens")
 async def upload_tokens(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    success,errors=0,[]
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    name,num=_clean(row['Название']),_clean(row['Номер'])
+                    name, num = _clean(row['Название']), _clean(row['Номер'])
                     if not name or not num: errors.append(f"Строка {line}: пустые данные"); continue
-                    inn=_clean(row.get('ИНН сотрудника')); eid,st=None,'свободен'
+                    inn = _clean(row.get('ИНН сотрудника'))
+                    eid, st = None, 'свободен'
                     if inn:
-                        emp=await conn.fetchrow("SELECT id FROM employees WHERE inn=$1",inn)
-                        if emp: eid,st=emp['id'],'занят'
+                        emp = await conn.fetchrow("SELECT id FROM employees WHERE inn=$1", inn)
+                        if emp: eid, st = emp['id'], 'занят'
                         else: errors.append(f"Строка {line}: сотрудник {inn} не найден")
-                    await conn.execute("INSERT INTO tokens(name,number,status,employee_id) VALUES($1,$2,$3,$4) ON CONFLICT(number) DO UPDATE SET name=EXCLUDED.name,status=EXCLUDED.status,employee_id=EXCLUDED.employee_id",name,num,st,eid)
-                    success+=1
+                    await conn.execute("INSERT INTO tokens(name,number,status,employee_id) VALUES($1,$2,$3,$4) ON CONFLICT(number) DO UPDATE SET name=EXCLUDED.name,status=EXCLUDED.status,employee_id=EXCLUDED.employee_id",
+                        name, num, st, eid)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
 
 @app.get("/cryptopro")
 async def get_cryptopro():
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT c.id,c.license_key,c.valid_to,c.status,e.full_name FROM cryptopro c LEFT JOIN employees e ON c.employee_id=e.id ORDER BY c.valid_to ASC NULLS LAST")
+            rows = await conn.fetch("SELECT c.id,c.license_key,c.valid_to,c.status,e.full_name FROM cryptopro c LEFT JOIN employees e ON c.employee_id=e.id ORDER BY c.valid_to ASC NULLS LAST")
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {})} for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.get("/cryptopro/free")
 async def get_free_cryptopro():
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT id,license_key,valid_to FROM cryptopro WHERE status='свободна' ORDER BY license_key")
+            rows = await conn.fetch("SELECT id,license_key,valid_to FROM cryptopro WHERE status='свободна' ORDER BY license_key")
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {})} for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.get("/employees/{emp_id}/cryptopro")
 async def get_employee_cryptopro(emp_id: int):
     try:
         async with db_conn() as conn:
-            rows=await conn.fetch("SELECT id,license_key,valid_to,status FROM cryptopro WHERE employee_id=$1",emp_id)
+            rows = await conn.fetch("SELECT id,license_key,valid_to,status FROM cryptopro WHERE employee_id=$1", emp_id)
             return [{**dict(r),**({'valid_to':r['valid_to'].strftime('%Y-%m-%d')} if r['valid_to'] else {})} for r in rows]
-    except Exception as e: return []
+    except Exception: return []
 
 @app.post("/cryptopro")
 async def create_cryptopro(request: Request):
     try:
-        data=await request.json()
-        vto=datetime.strptime(data['valid_to'],'%Y-%m-%d').date() if data.get('valid_to') else None
-        eid=int(data['employee_id']) if data.get('employee_id') and data['status']=='занята' else None
-        async with db_conn() as conn: await conn.execute("INSERT INTO cryptopro(license_key,valid_to,status,employee_id) VALUES($1,$2,$3,$4)",data['license_key'].strip(),vto,data['status'],eid)
+        data = await request.json()
+        vto = datetime.strptime(data['valid_to'],'%Y-%m-%d').date() if data.get('valid_to') else None
+        eid = int(data['employee_id']) if data.get('employee_id') and data['status']=='занята' else None
+        async with db_conn() as conn:
+            await conn.execute("INSERT INTO cryptopro(license_key,valid_to,status,employee_id) VALUES($1,$2,$3,$4)",
+                data['license_key'].strip(), vto, data['status'], eid)
         return {"status":"ok"}
-    except asyncpg.exceptions.UniqueViolationError: return {"status":"error","message":"Лицензия уже есть!"}
+    except asyncpg.exceptions.UniqueViolationError:
+        return {"status":"error","message":"Лицензия уже есть!"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/cryptopro/{crypto_id}/assign")
 async def assign_cryptopro(crypto_id: int, request: Request):
     try:
-        data=await request.json()
-        async with db_conn() as conn: await conn.execute("UPDATE cryptopro SET status='занята',employee_id=$1 WHERE id=$2",int(data['employee_id']),crypto_id)
+        data = await request.json()
+        async with db_conn() as conn:
+            await conn.execute("UPDATE cryptopro SET status='занята',employee_id=$1 WHERE id=$2", int(data['employee_id']), crypto_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/cryptopro/{crypto_id}/return")
 async def return_cryptopro(crypto_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("UPDATE cryptopro SET status='свободна',employee_id=NULL WHERE id=$1",crypto_id)
+        async with db_conn() as conn:
+            await conn.execute("UPDATE cryptopro SET status='свободна',employee_id=NULL WHERE id=$1", crypto_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.delete("/cryptopro/{crypto_id}")
 async def delete_cryptopro(crypto_id: int):
     try:
-        async with db_conn() as conn: await conn.execute("DELETE FROM cryptopro WHERE id=$1",crypto_id)
+        async with db_conn() as conn:
+            await conn.execute("DELETE FROM cryptopro WHERE id=$1", crypto_id)
         return {"status":"ok"}
     except Exception as e: return {"status":"error","message":str(e)}
 
 @app.post("/upload/cryptopro")
 async def upload_cryptopro(file: UploadFile = File(...)):
-    try: df=_read_excel(await file.read())
+    try: df = _read_excel(await file.read())
     except Exception as e: return {"status":"error","message":f"Ошибка файла: {e}"}
-    success,errors=0,[]
+    success, errors = 0, []
     try:
         async with db_conn() as conn:
-            for idx,row in df.iterrows():
-                line=idx+2
+            for idx, row in df.iterrows():
+                line = idx + 2
                 try:
-                    key=_clean(row['Ключ лицензии'])
+                    key = _clean(row['Ключ лицензии'])
                     if not key: errors.append(f"Строка {line}: пустой ключ"); continue
-                    vto=_parse_date(row.get('Действует до')); inn=_clean(row.get('ИНН сотрудника')); eid,st=None,'свободна'
+                    vto = _parse_date(row.get('Действует до'))
+                    inn = _clean(row.get('ИНН сотрудника'))
+                    eid, st = None, 'свободна'
                     if inn:
-                        emp=await conn.fetchrow("SELECT id FROM employees WHERE inn=$1",inn)
-                        if emp: eid,st=emp['id'],'занята'
+                        emp = await conn.fetchrow("SELECT id FROM employees WHERE inn=$1", inn)
+                        if emp: eid, st = emp['id'], 'занята'
                         else: errors.append(f"Строка {line}: сотрудник {inn} не найден")
-                    await conn.execute("INSERT INTO cryptopro(license_key,valid_to,status,employee_id) VALUES($1,$2,$3,$4) ON CONFLICT(license_key) DO UPDATE SET valid_to=EXCLUDED.valid_to,status=EXCLUDED.status,employee_id=EXCLUDED.employee_id",key,vto,st,eid)
-                    success+=1
+                    await conn.execute("INSERT INTO cryptopro(license_key,valid_to,status,employee_id) VALUES($1,$2,$3,$4) ON CONFLICT(license_key) DO UPDATE SET valid_to=EXCLUDED.valid_to,status=EXCLUDED.status,employee_id=EXCLUDED.employee_id",
+                        key, vto, st, eid)
+                    success += 1
                 except Exception as e: errors.append(f"Строка {line}: {e}")
-    except Exception as e: return {"status":"error","message":f"Ошибка БД: {e}"}
+    except Exception as e:
+        return {"status":"error","message":f"Ошибка БД: {e}"}
     return {"status":"ok","success":success,"errors":errors}
