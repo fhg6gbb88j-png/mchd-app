@@ -19,14 +19,24 @@ CREATE TABLE IF NOT EXISTS cryptopro (id BIGSERIAL PRIMARY KEY,license_key VARCH
 ALTER TABLE cryptopro ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'свободна';
 """
 
-def _parse_db() -> dict:
+def _parse_db():
     raw = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
     if not raw:
-        raise RuntimeError("DATABASE_URL не задан в настройках приложения ONREZA!")
+        raise RuntimeError("DATABASE_URL не задан")
     if raw.startswith("postgres://"):
         raw = raw.replace("postgres://", "postgresql://", 1)
     p = urlparse(raw)
+    # Удаляем sslmode и другие параметры, которые asyncpg может не понять
+    query_items = []
+    for item in p.query.split("&"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            if k.lower() not in ("sslmode", "ssl", "connection_limit"):
+                query_items.append(f"{k}={v}")
+    clean_query = "&".join(query_items)
+    clean_url = p._replace(query=clean_query).geturl()
     return {
+        "dsn": clean_url,
         "host": p.hostname,
         "port": p.port or 5432,
         "user": unquote(p.username or ""),
@@ -34,35 +44,20 @@ def _parse_db() -> dict:
         "database": p.path.lstrip("/") or None,
     }
 
-def _ssl_ctx():
+async def _connect():
+    cfg = _parse_db()
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-async def _connect_with_retry(max_attempts: int = 5, delay: float = 1.5):
-    p = _parse_db()
-    ctx = _ssl_ctx()
-    last_err = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            conn = await asyncpg.connect(
-                host=p["host"], port=p["port"],
-                user=p["user"], password=p["password"],
-                database=p["database"], ssl=ctx, timeout=15
-            )
-            print(f"✅ Подключение к БД успешно (попытка {attempt})", flush=True)
-            return conn
-        except Exception as e:
-            last_err = e
-            print(f"⚠️ Попытка {attempt}/{max_attempts} не удалась: {type(e).__name__}: {e}", flush=True)
-            if attempt < max_attempts:
-                await asyncio.sleep(delay)
-    raise last_err
+    return await asyncpg.connect(
+        cfg["dsn"],
+        ssl=ctx,
+        timeout=15
+    )
 
 @asynccontextmanager
 async def db_conn():
-    conn = await _connect_with_retry()
+    conn = await _connect()
     try:
         yield conn
     finally:
@@ -71,9 +66,9 @@ async def db_conn():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        p = _parse_db()
-        print(f"🔍 DB host={p['host']} port={p['port']} db={p['database']} user={p['user']}", flush=True)
-        conn = await _connect_with_retry()
+        cfg = _parse_db()
+        print(f"🔍 DB host={cfg['host']} port={cfg['port']} db={cfg['database']} user={cfg['user']}", flush=True)
+        conn = await _connect()
         await conn.execute(INIT_SQL)
         await conn.close()
         print("✅ БД подключена и таблицы созданы!", flush=True)
@@ -85,18 +80,14 @@ app = FastAPI(title="EP & MCHD Registry", lifespan=lifespan)
 
 @app.get("/debug/db")
 async def debug_db():
-    p = _parse_db()
-    out = {"host": p["host"], "port": p["port"], "user": p["user"], "database": p["database"]}
+    cfg = _parse_db()
     try:
-        conn = await _connect_with_retry(max_attempts=3, delay=1.0)
+        conn = await _connect()
         ver = await conn.fetchval("SELECT version()")
         await conn.close()
-        out["ok"] = True
-        out["server"] = ver
+        return {"ok": True, "host": cfg["host"], "server": ver}
     except Exception as e:
-        out["ok"] = False
-        out["error"] = f"{type(e).__name__}: {e}"
-    return out
+        return {"ok": False, "host": cfg["host"], "error": f"{type(e).__name__}: {e}"}
 
 # ---------- Excel helpers ----------
 def _read_excel(b: bytes) -> pd.DataFrame:
